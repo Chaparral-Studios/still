@@ -757,25 +757,49 @@
     }
   }
 
+  // Classify a file prefix by its magic bytes rather than by a header.
+  function classifyByMagic(bytes) {
+    if (!bytes || bytes.length < 12) return 'unknown';
+    const ascii = (o, n) => String.fromCharCode.apply(null, bytes.subarray(o, o + n));
+    if (ascii(0, 3) === 'GIF') return 'animated';
+    if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+      return isAnimatedWebPBuffer(bytes) ? 'animated' : 'static';
+    }
+    if (bytes[0] === 0x89 && ascii(1, 3) === 'PNG') {
+      return isAnimatedPNGBuffer(bytes) ? 'animated' : 'static';
+    }
+    if (ascii(4, 4) === 'ftyp') return isAnimatedAVIFBuffer(bytes) ? 'animated' : 'static';
+    if (bytes[0] === 0xFF && bytes[1] === 0xD8) return 'static'; // JPEG
+    return 'unknown';
+  }
+
+  // Range GET of the first 4KB, locally then through the service worker, and
+  // classify by magic bytes. Used when HEAD can't answer: signed-URL object
+  // stores (Aliyun OSS, S3 presigned) sign the method, so HEAD on a GET-signed
+  // URL is a 403, and image proxies in front of them (GitHub's camo) pass that
+  // through as a 404. That is how README animated WebPs on github.com leaked
+  // (QwenLM/Qwen-SVG, 2026-12-10).
+  function sniffExtensionless(u) {
+    return fetch(u, { credentials: 'omit', headers: { 'Range': 'bytes=0-4095' } })
+      .then((res) => (res.ok ? readFirstBytes(res, 4096) : null))
+      .catch(() => null)
+      .then((bytes) => (bytes && bytes.length ? bytes : bytesViaBackground(u)))
+      .then(classifyByMagic)
+      .catch(() => 'unknown');
+  }
+
   function detectAnimationForExtensionless(url) {
     return memoProbe('hd:', url, (u) => fetch(u, { method: 'HEAD', credentials: 'omit' })
       .then((res) => {
-        if (!res.ok) return 'unknown';
+        if (!res.ok) return sniffExtensionless(u);
         const cls = classifyByContentType(res.headers.get('content-type'));
-        if (cls !== 'frame-data') return cls;
-        // WebP / APNG / non-animated PNG / AVIF: need byte-level inspection.
-        return fetch(u, {
-          credentials: 'omit',
-          headers: { 'Range': 'bytes=0-4095' }
-        })
-          .then((res2) => readFirstBytes(res2, 4096))
-          .then((bytes) => {
-            return (isAnimatedWebPBuffer(bytes) || isAnimatedPNGBuffer(bytes) ||
-                    isAnimatedAVIFBuffer(bytes)) ? 'animated' : 'static';
-          })
-          .catch(() => 'unknown');
+        if (cls === 'animated' || cls === 'static') return cls;
+        // 'frame-data' (WebP / PNG / AVIF need byte inspection) or a content
+        // type we can't classify: read the bytes.
+        return sniffExtensionless(u);
       })
-      .catch(() => probeViaBackground(u)));
+      .catch(() => probeViaBackground(u).then((cls) =>
+        (cls === 'animated' || cls === 'static') ? cls : sniffExtensionless(u))));
   }
 
   // --- Spacer detection ---

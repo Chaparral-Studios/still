@@ -125,6 +125,21 @@ function createHandler(corsOrigin) {
       return;
     }
 
+    // Signed-URL object store behind an image proxy (GitHub camo → Aliyun
+    // OSS, QwenLM/Qwen-SVG README): GET works, HEAD is refused because the
+    // signature covers the method. Extensionless, so only the bytes can tell.
+    if (urlPath === '/signed-anim-webp' || urlPath === '/signed-static-webp') {
+      if (req.method === 'HEAD') {
+        res.writeHead(403, { 'Content-Type': 'application/xml' });
+        res.end();
+        return;
+      }
+      const f = urlPath === '/signed-anim-webp' ? 'animated.webp' : 'static.webp';
+      res.writeHead(200, { 'Content-Type': 'image/webp' });
+      res.end(fs.readFileSync(path.join(TESTS_DIR, 'fixtures', f)));
+      return;
+    }
+
     if (urlPath === '/cdn-image') {
       const gifPath = path.join(TESTS_DIR, 'fixtures', 'animated.gif');
       const data = fs.readFileSync(gifPath);
@@ -421,6 +436,25 @@ test.describe('Still — block and replace logic', () => {
 
     const src = await page.$eval('#img-extensionless', el => el.src);
     expect(src).toMatch(/^data:image\/svg\+xml/);
+  });
+
+  test('extensionless animated WebP whose HEAD is refused is classified by its bytes (signed-URL / camo pattern)', async ({ page }) => {
+    await injectContentScript(page);
+    await page.goto(baseURL + '/test-page.html');
+    await page.evaluate((base) => {
+      for (const [id, p] of [['img-signed-anim', '/signed-anim-webp'], ['img-signed-static', '/signed-static-webp']]) {
+        const img = document.createElement('img');
+        img.id = id;
+        img.src = base + p;
+        document.body.appendChild(img);
+      }
+    }, baseURL);
+    await page.addScriptTag({ path: CONTENT_SCRIPT });
+    await page.waitForFunction(() => {
+      const a = document.getElementById('img-signed-anim');
+      const s = document.getElementById('img-signed-static');
+      return a.dataset.still === 'replaced' && s.dataset.still === 'static';
+    }, { timeout: 5000 });
   });
 
   test('per-host CSS rule pack — applies matching rules and beats inline style', async ({ page }) => {
