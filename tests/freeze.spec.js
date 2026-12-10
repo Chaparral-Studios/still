@@ -718,6 +718,37 @@ test.describe('Still — block and replace logic', () => {
     expect(bg).toBe('none');
   });
 
+  test('blocks CSS mask-image animated GIFs (act.mit.edu cursor)', async ({ page }) => {
+    await injectContentScript(page);
+    await page.goto(baseURL + '/test-page.html');
+
+    // Same shape as act.mit.edu: a solid div shown through an animated GIF mask.
+    await page.evaluate((base) => {
+      const div = document.createElement('div');
+      div.id = 'mask-gif-div';
+      div.style.width = '200px';
+      div.style.height = '200px';
+      div.style.background = '#0f0';
+      div.style.maskImage = `url(${base}/fixtures/animated.gif)`;
+      div.style.webkitMaskImage = `url(${base}/fixtures/animated.gif)`;
+      document.body.appendChild(div);
+    }, baseURL);
+
+    await page.addScriptTag({ path: CONTENT_SCRIPT });
+
+    await page.waitForFunction(() => {
+      const div = document.getElementById('mask-gif-div');
+      return div && div.dataset.stillBg === 'blocked';
+    }, { timeout: 5000 });
+
+    const st = await page.$eval('#mask-gif-div', el => {
+      const cs = getComputedStyle(el);
+      return { mask: cs.maskImage || cs.webkitMaskImage, vis: cs.visibility };
+    });
+    expect(st.mask).toBe('none');
+    expect(st.vis).toBe('hidden');
+  });
+
   test('does NOT block CSS background-image for non-GIF', async ({ page }) => {
     await injectContentScript(page);
     await page.goto(baseURL + '/test-page.html');
