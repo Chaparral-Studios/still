@@ -1089,16 +1089,26 @@
 
   const bgChecked = new WeakSet();
 
+  // An animated GIF can reach the screen through more than background-image.
+  // act.mit.edu's click cursor is a solid green div whose `mask-image` is a
+  // spinning moiré GIF: background-image is `none`, so the old background-only
+  // check never saw it, and Still showed the animation.
+  const GIF_URL_RE = /url\(["']?[^"')]*\.gif(\?[^"')]*)?["']?\)/i;
+
   function scanBackgroundImages() {
     // querySelectorAll('*') is expensive — limit to elements likely to have bg images
-    const candidates = document.querySelectorAll('div, span, a, section, aside, figure, li, td, button, header, footer');
+    const candidates = document.querySelectorAll('div, span, a, section, aside, figure, li, td, button, header, footer, i, p');
     for (const el of candidates) {
       if (bgChecked.has(el)) continue;
-      const bg = getComputedStyle(el).backgroundImage;
-      if (!bg || bg === 'none') {
+      const cs = getComputedStyle(el);
+      const bg = cs.backgroundImage;
+      const mask = cs.maskImage || cs.webkitMaskImage;
+      const border = cs.borderImageSource;
+      const has = (v) => v && v !== 'none';
+      if (!has(bg) && !has(mask) && !has(border)) {
         // Negative-cache, but only once the page has fully loaded: caching
-        // "no background" while stylesheets are still arriving would
-        // permanently skip an element whose gif background applies late.
+        // "no image" while stylesheets are still arriving would
+        // permanently skip an element whose gif applies late.
         // Without this cache, every mutation-triggered scan re-ran
         // getComputedStyle (a forced style resolution) on nearly every
         // element on the page — the dominant scan cost on large pages.
@@ -1106,9 +1116,24 @@
         continue;
       }
       bgChecked.add(el);
-      // Check if any url() in the background-image points to a GIF
-      if (/url\(["']?[^"')]*\.gif(\?[^"')]*)?["']?\)/i.test(bg)) {
+      if (has(bg) && GIF_URL_RE.test(bg)) {
         el.style.setProperty('background-image', 'none', 'important');
+        el.dataset.stillBg = 'blocked';
+      }
+      if (has(border) && GIF_URL_RE.test(border)) {
+        el.style.setProperty('border-image-source', 'none', 'important');
+        el.dataset.stillBg = 'blocked';
+      }
+      if (has(mask) && GIF_URL_RE.test(mask)) {
+        // Without its mask the element would paint as a solid block of its
+        // background. There is no faithful still version of an animated mask,
+        // so hide an element that is only decoration; one that holds content
+        // keeps its content and loses the mask.
+        el.style.setProperty('mask-image', 'none', 'important');
+        el.style.setProperty('-webkit-mask-image', 'none', 'important');
+        if (!el.children.length && !el.textContent.trim()) {
+          el.style.setProperty('visibility', 'hidden', 'important');
+        }
         el.dataset.stillBg = 'blocked';
       }
     }
