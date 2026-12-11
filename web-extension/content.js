@@ -73,6 +73,11 @@
     try { return img.matches(HIDE_PICTURE_SELECTOR); } catch (e) { return false; }
   }
 
+  // <video> posters that are GIFs (see stillPoster). One rule string, shared
+  // by the document sheet and the shadow-root sheet.
+  const POSTER_GIF_RULE = 'video[poster*=".gif" i] { visibility: hidden !important; }';
+  const POSTER_GIF_RE = /\.gif(?:[?#]|$)/i;
+
   // --- CSS: hide potentially-animated images while checking; stabilize replaced images;
   //         kill all transitions to prevent smooth/subliminal motion ---
   const style = document.createElement('style');
@@ -144,7 +149,12 @@
     // driven hover/intersection handlers can't restart playback.
     'video[data-still-video="blocked"] {',
     '  display: none !important;',
-    '}'
+    '}',
+    // A video's poster can itself be an animated GIF (Reddit's player:
+    // poster="media.redd.it/….gif" on a paused <video>), and a GIF poster
+    // animates even while the video is paused. Hidden until stillPoster()
+    // moves the GIF out of `poster`, after which this no longer matches.
+    POSTER_GIF_RULE
   ].join('\n');
   (document.head || document.documentElement).appendChild(style);
 
@@ -174,7 +184,8 @@
     ':not(#-still-):not(#-still-):not(#-still-):not(#-still-):not(#-still-):not(#-still-)::after' +
     ' { transition-duration: 0s !important; scroll-behavior: auto !important; }',
     'svg [data-still-svg-settling] { visibility: hidden !important; }',
-    'video[data-still-video="blocked"] { display: none !important; }'
+    'video[data-still-video="blocked"] { display: none !important; }',
+    POSTER_GIF_RULE
   ].join('\n');
   // Template for the main world to read: media="not all" keeps it inert in
   // the document (the document already carries these rules).
@@ -200,6 +211,7 @@
   const shadowListenerRoots = new WeakSet();
   function coverShadowRoot(root) {
     if (!root) return;
+    stillPostersIn(root);
     if (root.__stillCovered) {
       // A component library may have reassigned adoptedStyleSheets since
       // (Lit's adoptStyles), dropping the sheet — re-adopt on this scan.
@@ -1369,7 +1381,24 @@
     try { v.pause(); } catch (err) {}
   }, true);
 
+  // Move an animated-GIF poster out of `poster` so it can't play. The video
+  // then shows as an ordinary paused video (its first frame once loaded).
+  // The original URL is kept in data-still-poster.
+  function stillPoster(v) {
+    try {
+      const p = v.getAttribute('poster');
+      if (!p || !POSTER_GIF_RE.test(p)) return;
+      v.setAttribute('data-still-poster', p);
+      v.removeAttribute('poster');
+    } catch (e) {}
+  }
+
+  function stillPostersIn(root) {
+    try { root.querySelectorAll('video[poster]').forEach(stillPoster); } catch (e) {}
+  }
+
   function handleVideo(v) {
+    stillPoster(v);
     if (noPlayHost || !v.hasAttribute('data-still-user-play')) {
       try { v.pause(); } catch (e) {}
     }
@@ -2292,6 +2321,11 @@
             }
             continue;
           }
+          // A page (re)setting a GIF poster on a light-DOM video.
+          if (mutation.attributeName === 'poster') {
+            if (target.tagName === 'VIDEO') stillPoster(target);
+            continue;
+          }
           // Skip already-replaced images — the lock and CSS handle them
           if (target.tagName === 'IMG' && target.dataset.still === 'replaced') {
             const descriptor = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
@@ -2352,7 +2386,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['src', 'srcset', 'data-still-canvas', 'data-still-off', 'data-still-on']
+      attributeFilter: ['src', 'srcset', 'poster', 'data-still-canvas', 'data-still-off', 'data-still-on']
     });
 
   }

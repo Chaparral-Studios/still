@@ -749,6 +749,59 @@ test.describe('Still — block and replace logic', () => {
     expect(st.vis).toBe('hidden');
   });
 
+  test('removes an animated-GIF video poster (Reddit player)', async ({ page }) => {
+    await injectContentScript(page);
+    await page.goto(baseURL + '/test-page.html');
+
+    await page.evaluate((base) => {
+      const v = document.createElement('video');
+      v.id = 'gif-poster-video';
+      v.width = 200; v.height = 150;
+      v.setAttribute('poster', `${base}/fixtures/animated.gif?v=4`);
+      document.body.appendChild(v);
+      // Same shape inside an open shadow root, as in <shreddit-player>.
+      const host = document.createElement('div');
+      host.id = 'player-host';
+      document.body.appendChild(host);
+      const sv = document.createElement('video');
+      sv.id = 'shadow-gif-poster-video';
+      sv.setAttribute('poster', `${base}/fixtures/animated.gif`);
+      host.attachShadow({ mode: 'open' }).appendChild(sv);
+    }, baseURL);
+
+    await page.addScriptTag({ path: CONTENT_SCRIPT });
+
+    await page.waitForFunction(() => {
+      const v = document.getElementById('gif-poster-video');
+      const sv = document.getElementById('player-host').shadowRoot.getElementById('shadow-gif-poster-video');
+      return !v.hasAttribute('poster') && !sv.hasAttribute('poster');
+    }, { timeout: 5000 });
+
+    const st = await page.$eval('#gif-poster-video', el => ({
+      kept: el.getAttribute('data-still-poster'), vis: getComputedStyle(el).visibility }));
+    expect(st.kept).toContain('animated.gif');
+    expect(st.vis).toBe('visible');
+
+    // A page re-setting the GIF poster gets it moved out again.
+    await page.$eval('#gif-poster-video', (el) => el.setAttribute('poster', el.getAttribute('data-still-poster')));
+    await page.waitForFunction(() => !document.getElementById('gif-poster-video').hasAttribute('poster'), { timeout: 5000 });
+  });
+
+  test('keeps a static video poster', async ({ page }) => {
+    await injectContentScript(page);
+    await page.goto(baseURL + '/test-page.html');
+    await page.evaluate((base) => {
+      const v = document.createElement('video');
+      v.id = 'png-poster-video';
+      v.setAttribute('poster', `${base}/fixtures/static.png`);
+      document.body.appendChild(v);
+    }, baseURL);
+    await page.addScriptTag({ path: CONTENT_SCRIPT });
+    await page.waitForTimeout(1500);
+    const poster = await page.$eval('#png-poster-video', el => el.getAttribute('poster'));
+    expect(poster).toContain('static.png');
+  });
+
   test('does NOT block CSS background-image for non-GIF', async ({ page }) => {
     await injectContentScript(page);
     await page.goto(baseURL + '/test-page.html');

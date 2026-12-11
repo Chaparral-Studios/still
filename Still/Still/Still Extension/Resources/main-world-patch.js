@@ -651,7 +651,8 @@
     ':not(#-still-):not(#-still-):not(#-still-):not(#-still-):not(#-still-):not(#-still-)::after' +
     ' { transition-duration: 0s !important; scroll-behavior: auto !important; }',
     'svg [data-still-svg-settling] { visibility: hidden !important; }',
-    'video[data-still-video="blocked"] { display: none !important; }'
+    'video[data-still-video="blocked"] { display: none !important; }',
+    'video[poster*=".gif" i] { visibility: hidden !important; }'
   ].join('\n');
   let mwShadowSheet = null;
   let mwSheetFromTemplate = false; // fallback text is replaced once the template exists
