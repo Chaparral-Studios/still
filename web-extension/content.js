@@ -233,7 +233,7 @@
           if (!enabled || siteAllowed) return;
           const t = e.target;
           if (!t || typeof t.getAnimations !== 'function') return;
-          try { for (const a of t.getAnimations()) neutralizeAnimation(a); } catch (err) {}
+          try { for (const a of startedAnimations(e)) neutralizeAnimation(a); } catch (err) {}
         }, { capture: true, passive: true });
       } catch (e) {}
     }
@@ -363,11 +363,24 @@
 
   // --- State ---
 
+  // The site this frame belongs to, for the allowlist. blob:, data:, srcdoc
+  // and about:blank frames have no hostname of their own, so they follow the
+  // nearest ancestor that has one: allowing a site must allow these too.
+  function siteHost() {
+    if (location.hostname) return location.hostname;
+    try {
+      for (const origin of location.ancestorOrigins || []) {
+        if (origin && origin !== 'null') return new URL(origin).hostname;
+      }
+    } catch (e) {}
+    return '';
+  }
+
   function checkState() {
     storageGet(['enabled', 'allowlist']).then((result) => {
       enabled = result.enabled !== false;
       const allowlist = result.allowlist || [];
-      siteAllowed = allowlist.includes(location.hostname);
+      siteAllowed = allowlist.includes(siteHost());
 
       // Signal the main-world patch (canvas freezing lives there and has no
       // storage access). Setting this on <html> makes it skip new freezes and,
@@ -2502,6 +2515,14 @@
   // next paint — at most one frame of the animation is ever visible.
   // (WAAPI element.animate() calls fire no such event; those remain covered
   // only by the timed passes — no reported site needs more yet.)
+  // For an animation on ::before/::after the event's target is the element
+  // that owns the pseudo-element, and plain getAnimations() leaves the
+  // pseudo-element's animations out. That let every spinner drawn with ::after
+  // and switched on by a class change spin untouched. { subtree: true }
+  // includes them; asked for only then, because it walks the descendants too.
+  function startedAnimations(e) {
+    return e.target.getAnimations(e.pseudoElement ? { subtree: true } : undefined);
+  }
   function installAnimationStartCanceller() {
     try {
       document.addEventListener('animationstart', (e) => {
@@ -2509,7 +2530,7 @@
         const t = e.target;
         if (!t || typeof t.getAnimations !== 'function') return;
         try {
-          for (const a of t.getAnimations()) neutralizeAnimation(a);
+          for (const a of startedAnimations(e)) neutralizeAnimation(a);
         } catch (err) {}
       }, { capture: true, passive: true });
     } catch (e) {}
