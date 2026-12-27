@@ -5,6 +5,9 @@ with what is actually published; it is the record of what was submitted.
 
 ---
 
+Live item: https://chromewebstore.google.com/detail/ookcnmccoemedgdijboonafcfhbmoiec
+(version 1.0, published April 2026)
+
 ## Item name (max 75)
 
 ```
@@ -62,13 +65,16 @@ automatically.
 CONTROL
 
 The toolbar popup has two switches: turn Still off everywhere, or allow the
-site you are currently on. The badge shows how much was stopped on the page.
+site you are currently on. Both settings follow you to other Chrome profiles
+and computers signed in to the same Google Account. The badge shows how much was
+stopped on the page.
 
 PRIVACY
 
 Still collects nothing. No analytics, no accounts, no telemetry, no external
-servers. Your settings (on/off, and your list of allowed sites) are stored
-locally in the browser. See the privacy policy for details.
+servers. Your settings (on/off, and your list of allowed sites) are stored in
+your browser. If you sync Chrome, they are also saved to your Google Account so
+they follow you between browsers. See the privacy policy for details.
 
 OPEN SOURCE
 
@@ -102,9 +108,10 @@ stored — the script only inspects and modifies the page it runs in.
 **`storage`**
 
 ```
-Stores the user's own settings locally: whether Still is enabled, and the list
-of sites the user has chosen to allow animations on. Nothing is synced or sent
-anywhere.
+Stores the user's own settings: whether Still is enabled, and the list of sites
+the user has chosen to allow animations on. chrome.storage.sync is used so these
+two settings follow the user between their own signed-in browsers. Nothing is
+sent to the developer or any third party.
 ```
 
 **`activeTab`**
@@ -144,7 +151,7 @@ evaluated at runtime.
 
 ## Data-use disclosures (Privacy practices tab)
 
-Answer **No** to every data-collection category:
+Answer **No** to every category below:
 
 | Category | Answer |
 | --- | --- |
@@ -157,6 +164,20 @@ Answer **No** to every data-collection category:
 | Web history | No |
 | User activity | No |
 | Website content | No |
+
+From January 2027 the dashboard adds two choices: an "I do not collect any user
+data" checkbox, and an "Other user data" category for data that leaves the
+device and fits no other category
+([announcement](https://developer.chrome.com/blog/cws-updates-dec-2026)). Chrome
+sync does send Still's two settings off the device, to the user's own Google
+Account. Google's FAQ counts storage.sync as handling user data, so when the
+field appears, the careful choice is **Other user data**, with this explanation:
+
+```
+The user's own settings (on/off, and the list of sites where they allow
+animation) are saved with chrome.storage.sync so they follow the user between
+their own signed-in browsers. The developer never receives them.
+```
 
 Then check all three certification boxes — they are all true for Still:
 
@@ -172,8 +193,8 @@ autoplaying video, and CSS/canvas/SVG animation — for users who experience
 migraine, nausea, or seizures from that motion.
 ```
 
-**Privacy policy URL**: `https://chaparral-studios.github.io/still/privacy.html`
-— served from `docs/privacy.html` once GitHub Pages is enabled (see README).
+**Privacy policy URL**: `https://github.com/Chaparral-Studios/still/blob/main/PRIVACY.md`
+— already set on the live listing. It shows whatever `PRIVACY.md` says on `main`.
 
 ---
 

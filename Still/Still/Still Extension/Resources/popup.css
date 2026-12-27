@@ -80,3 +80,9 @@ h1 {
   font-size: 12px;
   color: #999;
 }
+
+.note {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #767676;
+}

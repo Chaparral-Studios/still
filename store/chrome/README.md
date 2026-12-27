@@ -27,32 +27,26 @@ without the extension loaded, and composes the labelled comparison.
 
 Requires `ffmpeg` on PATH.
 
-## One-time setup
+## Submit an update
 
-1. **Register as a developer** — https://chrome.google.com/webstore/devconsole,
-   one-time US$5 fee, paid with the Google account that will own the listing.
-   Use an account you will keep: transferring a published item later is
-   awkward.
-2. **Host the privacy policy.** The store requires a public URL, not a file.
-   The page is already written and committed at `docs/privacy.html`, so the
-   only step left is to serve it: repository **Settings → Pages → Deploy from
-   branch → `main` → `/docs`**.
+Still is already published, so every release is an update to the existing item:
+https://chromewebstore.google.com/detail/ookcnmccoemedgdijboonafcfhbmoiec
 
-   The URL becomes `https://chaparral-studios.github.io/still/privacy.html`.
-   Open it before submitting — a 404 here is a guaranteed rejection.
-
-## Submit
-
-1. Developer Console → **Add new item** → upload the zip.
-2. **Store listing** tab — name, short description, detailed description,
-   category (Accessibility), language, screenshots, 128×128 icon. All the text
-   is in `listing.md`.
-3. **Privacy practices** tab — single purpose, the permission justifications
-   (one per permission, all in `listing.md`), "No" to every data-collection
-   category, all three certification checkboxes, and the privacy policy URL.
-4. **Distribution** — Public, all regions (or start Unlisted if you want to
-   test the install flow before it is findable).
-5. **Submit for review.**
+1. Merge `PRIVACY.md` changes to `main` first. The listing's privacy policy link
+   points at that file, and Google compares it with the disclosures.
+2. Make sure `"version"` in `web-extension/manifest.json` is higher than the
+   published version, then run `npm run store:package`.
+3. Open the [Developer Dashboard](https://chrome.google.com/webstore/devconsole)
+   with the Google account that owns the listing, and open **Still**. Do not use
+   **Add new item**: that makes a second listing that existing users never get.
+4. **Package** → **Upload new package** → the zip from `dist/`.
+5. **Store listing** — paste the text from `listing.md` and replace the
+   screenshots.
+6. **Privacy** — paste the single purpose and one justification per permission,
+   set the data-use answers, and check the privacy policy URL. All are in
+   `listing.md`. `webRequest` is new since version 1.0, so it needs its
+   justification.
+7. **Submit for review.**
 
 ## What to expect from review
 
@@ -65,15 +59,6 @@ strings in `listing.md` each name the one feature the permission serves.
 If it is rejected, the notice names the specific policy section. Fix, bump
 `version` in `manifest.json`, rebuild the zip, resubmit — the review clock
 restarts.
-
-## Updating later
-
-1. Bump `"version"` in `web-extension/manifest.json` (the store rejects a
-   re-upload of an existing version number).
-2. `npm run store:package`
-3. Upload the new zip to the existing item, then **Submit for review** again.
-   Updates to an item with broad permissions are re-reviewed, but usually
-   faster than the first submission.
 
 ## Note on the other stores
 
