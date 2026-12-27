@@ -1,0 +1,7 @@
+# Public pages checked for motion Still misses. One URL per line.
+# Number = open issue that reported it.
+https://ibx.mta.info/            # 36
+https://www.axios.com/           # 12
+https://rowhomeproductions.com/  # 15
+https://topodesigns.com/         # 17
+https://www.nytimes.com/         # 29

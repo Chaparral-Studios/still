@@ -4,6 +4,26 @@ Headlessly records a website, frame-diffs the video, and reports whether
 the Still extension is blocking motion. Nothing ever paints to your display
 — safe for migraine-sensitive testing.
 
+## Find motion Still misses (text only)
+
+`find-missed.mts` loads each page with Still on, watches it load, then holds
+still at the top, middle and bottom. It reports every area that keeps changing
+and what is changing it. Frames are compared in memory and never saved, so it
+produces no recordings or images.
+
+```bash
+npx tsx tests/motion/find-missed.mts --self-test          # prove the detector works
+npx tsx tests/motion/find-missed.mts https://example.com  # one or more pages
+npx tsx tests/motion/find-missed.mts --sites tests/motion/watch-sites.txt --out /tmp/report.json
+```
+
+Add `--view phone` for a phone-sized page. A page marked "partial" had hosts
+that did not load, so "no motion found" there does not clear it.
+
+It does not cover motion that only happens during scrolling (parallax, flicker
+on scroll; use `diagnose-scroll.mts` or `diagnose-flicker.mts`), on hover, or
+behind a sign-in. It ignores the blinking text cursor in a focused field.
+
 ## Files
 
 - `record.mts` — Playwright headless recorder (optional extension load, optional cookies).
