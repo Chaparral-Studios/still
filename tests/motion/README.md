@@ -17,6 +17,9 @@ npx tsx tests/motion/find-missed.mts https://example.com  # one or more pages
 npx tsx tests/motion/find-missed.mts --sites tests/motion/watch-sites.txt --out /tmp/report.json
 ```
 
+The same check runs on GitHub from Actions > Find missed motion > Run workflow.
+It has no schedule. The report appears on the run's page.
+
 Add `--view phone` for a phone-sized page. A page marked "partial" had hosts
 that did not load, so "no motion found" there does not clear it.
 

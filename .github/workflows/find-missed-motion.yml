@@ -1,0 +1,45 @@
+name: Find missed motion
+
+# Started by hand from the Actions tab. No schedule on purpose.
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: 'Pages to check, separated by spaces (blank = tests/motion/watch-sites.txt)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Prove the detector works
+        run: npx tsx tests/motion/find-missed.mts --self-test
+      - name: Check the pages
+        shell: bash # turns on pipefail, so a failed check is not hidden by tee
+        env:
+          URLS: ${{ inputs.urls }}
+        run: |
+          if [ -n "$URLS" ]; then
+            read -ra pages <<< "$URLS"
+          else
+            pages=(--sites tests/motion/watch-sites.txt)
+          fi
+          npx tsx tests/motion/find-missed.mts "${pages[@]}" | tee report.txt
+      - name: Put the report on the run page
+        if: always()
+        run: |
+          if [ -f report.txt ]; then
+            { echo '~~~text'; cat report.txt; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
