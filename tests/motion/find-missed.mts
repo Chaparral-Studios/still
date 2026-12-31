@@ -61,6 +61,7 @@ type Finding = Region & { when: string; element: string; causes: string[] };
 type Result = {
   url: string; view: string; status: 'ok' | 'incomplete' | 'blocked' | 'error'; note?: string;
   findings: Finding[]; failedHosts: string[];
+  settled: number; // areas that changed while held still, then stopped
 };
 
 // Kept as a string: tsx injects a helper into nested functions that does not
@@ -151,6 +152,8 @@ async function explainIn(frame: Frame, r: { x: number; y: number; w: number; h: 
 
 type Shot = { t: number; data: string };
 
+const overlap = (a: Region, b: Region) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
 async function movingRegions(shots: Shot[], minChanges: number, minSeconds: number): Promise<Region[]> {
   let prev: Buffer | null = null, W = 0, H = 0, cols = 0, rows = 0;
   let count = new Uint16Array(0), first = new Float64Array(0), last = new Float64Array(0);
@@ -209,7 +212,7 @@ async function check(url: string, withStill = true, topOnly = false): Promise<Re
 }
 
 async function visit(url: string, withStill: boolean, topOnly: boolean): Promise<Result> {
-  const res: Result = { url, view: phone ? 'phone' : 'desktop', status: 'ok', findings: [], failedHosts: [] };
+  const res: Result = { url, view: phone ? 'phone' : 'desktop', status: 'ok', findings: [], failedHosts: [], settled: 0 };
   const profile = mkdtempSync(join(tmpdir(), 'still-missed-'));
   let context;
   try {
@@ -240,8 +243,8 @@ async function visit(url: string, withStill: boolean, topOnly: boolean): Promise
       await cdp.send('Page.stopScreencast');
       return shots;
     };
-    const record = async (when: string, taken: Shot[], minChanges: number, minSeconds: number) => {
-      for (const r of (await movingRegions(taken, minChanges, minSeconds)).slice(0, 8)) {
+    const record = async (when: string, regions: Region[]) => {
+      for (const r of regions.slice(0, 8)) {
         const why = await explainIn(page.mainFrame(), r);
         res.findings.push({ ...r, when, ...why });
       }
@@ -262,13 +265,24 @@ async function visit(url: string, withStill: boolean, topOnly: boolean): Promise
       if (!on) throw new Error(NOT_READY);
     }
     // Content popping in is normal during a load, so ask for more repeats.
-    await record('while loading', loadShots, 8, 0.7);
+    await record('while loading', await movingRegions(loadShots, 8, 0.7));
     const stops = [['at the top', 0], ['halfway down', 0.5], ['at the bottom', 1]] as const;
     for (const [when, at] of topOnly ? stops.slice(0, 1) : stops) {
       await page.evaluate(`window.scrollTo({ top: ${at} * (document.documentElement.scrollHeight - innerHeight), behavior: 'instant' })`);
       await page.waitForTimeout(1500);
       await page.evaluate('window.__missed.reset()');
-      await record(when, await watch(HOLD_MS), 3, 1);
+      let regions = await movingRegions(await watch(HOLD_MS), 3, 1);
+      if (regions.length) {
+        // An ad or picture arriving late also changes a few times, then stops.
+        // Look again, and report only what is still moving in the same place.
+        await page.waitForTimeout(2000);
+        await page.evaluate('window.__missed.reset()');
+        const again = await movingRegions(await watch(HOLD_MS), 3, 1);
+        const settled = regions.filter((a) => !again.some((b) => overlap(a, b)));
+        regions = again.filter((b) => regions.some((a) => overlap(a, b)));
+        res.settled += settled.length;
+      }
+      await record(when, regions);
     }
     res.failedHosts = [...failed].sort();
     if (failed.size) { res.status = 'incomplete'; res.note = `${failed.size} hosts did not load`; }
@@ -285,6 +299,7 @@ function print(r: Result) {
   const head = r.status === 'error' || r.status === 'blocked' ? `NOT CHECKED (${r.status}: ${r.note})`
     : `${r.findings.length ? `${r.findings.length} moving area(s)` : 'no motion found'}${r.note ? ` (partial: ${r.note})` : ''}`;
   console.log(`\n${r.url} [${r.view}]: ${head}`);
+  if (r.settled) console.log(`  (${r.settled} other area(s) changed at first, then stopped)`);
   for (const f of r.findings) {
     console.log(`  - ${f.when}: ${f.element}, ${f.w}x${f.h}px at ${f.x},${f.y}, changed ${f.changes} times over ${f.seconds}s`);
     for (const c of f.causes) console.log(`      ${c}`);
