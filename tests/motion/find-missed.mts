@@ -56,7 +56,7 @@ const TILE_PIXELS = 4;    // changed pixels that make a tile "changed"
 const LOAD_MS = 5000;
 const HOLD_MS = 3000;
 
-type Region = { x: number; y: number; w: number; h: number; changes: number; seconds: number };
+type Region = { x: number; y: number; w: number; h: number; changes: number; seconds: number; travels: boolean };
 type Finding = Region & { when: string; element: string; causes: string[] };
 type Result = {
   url: string; view: string; status: 'ok' | 'incomplete' | 'blocked' | 'error'; note?: string;
@@ -152,12 +152,21 @@ async function explainIn(frame: Frame, r: { x: number; y: number; w: number; h: 
 
 type Shot = { t: number; data: string };
 
-const overlap = (a: Region, b: Region) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+// Something that travels has moved on by the second look, so sharing a row or
+// a column is enough for it.
+const sameMotion = (a: Region, b: Region) => {
+  const across = a.x < b.x + b.w && b.x < a.x + a.w, down = a.y < b.y + b.h && b.y < a.y + a.h;
+  return a.travels && b.travels ? across || down : across && down;
+};
 
-async function movingRegions(shots: Shot[], minChanges: number, minSeconds: number): Promise<Region[]> {
+// Two ways to qualify: a tile that keeps changing (a spinner), or a joined
+// area that changes in many frames while no single tile does so for long (a
+// progress bar growing, a banner sliding past).
+async function movingRegions(shots: Shot[], minChanges: number, minSeconds: number, minTravelFrames: number): Promise<Region[]> {
   let prev: Buffer | null = null, W = 0, H = 0, cols = 0, rows = 0;
   let count = new Uint16Array(0), first = new Float64Array(0), last = new Float64Array(0);
-  for (const s of shots) {
+  const frames: number[][] = []; // tile -> the frames it changed in
+  for (const [n, s] of shots.entries()) {
     const { data, info } = await sharp(Buffer.from(s.data, 'base64')).removeAlpha().raw().toBuffer({ resolveWithObject: true });
     if (!prev || info.width !== W || info.height !== H) {
       if (!count.length) {
@@ -177,30 +186,39 @@ async function movingRegions(shots: Shot[], minChanges: number, minSeconds: numb
       for (let k = 0; k < changed.length; k++) if (changed[k] >= TILE_PIXELS) {
         if (!count[k]) first[k] = s.t;
         count[k]++; last[k] = s.t;
+        (frames[k] ||= []).push(n);
       }
     }
     prev = data;
   }
-  // Join neighbouring tiles that kept changing.
-  const live = (k: number) => count[k] >= minChanges && last[k] - first[k] >= minSeconds;
-  const seen = new Set<number>();
   const out: Region[] = [];
-  for (let k = 0; k < count.length; k++) {
-    if (seen.has(k) || !live(k)) continue;
-    let x0 = cols, y0 = rows, x1 = 0, y1 = 0, n = 0, secs = 0;
-    const stack = [k]; seen.add(k);
-    while (stack.length) {
-      const c = stack.pop()!, cx = c % cols, cy = (c / cols) | 0;
-      x0 = Math.min(x0, cx); x1 = Math.max(x1, cx); y0 = Math.min(y0, cy); y1 = Math.max(y1, cy);
-      n = Math.max(n, count[c]); secs = Math.max(secs, last[c] - first[c]);
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const nx = cx + dx, ny = cy + dy, nk = ny * cols + nx;
-        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows || seen.has(nk) || !live(nk)) continue;
-        seen.add(nk); stack.push(nk);
+  const join = (live: (k: number) => boolean, travels: boolean) => {
+    const seen = new Set<number>();
+    for (let k = 0; k < count.length; k++) {
+      if (seen.has(k) || !live(k)) continue;
+      let x0 = cols, y0 = rows, x1 = 0, y1 = 0, most = 0, t0 = Infinity, t1 = 0;
+      const changedIn = new Set<number>();
+      const stack = [k]; seen.add(k);
+      while (stack.length) {
+        const c = stack.pop()!, cx = c % cols, cy = (c / cols) | 0;
+        x0 = Math.min(x0, cx); x1 = Math.max(x1, cx); y0 = Math.min(y0, cy); y1 = Math.max(y1, cy);
+        most = Math.max(most, count[c]); t0 = Math.min(t0, first[c]); t1 = Math.max(t1, last[c]);
+        for (const n of frames[c]) changedIn.add(n);
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = cx + dx, ny = cy + dy, nk = ny * cols + nx;
+          if (nx < 0 || ny < 0 || nx >= cols || ny >= rows || seen.has(nk) || !live(nk)) continue;
+          seen.add(nk); stack.push(nk);
+        }
       }
+      if (travels && (changedIn.size < minTravelFrames || t1 - t0 < minSeconds)) continue;
+      const region: Region = { x: x0 * TILE, y: y0 * TILE, w: (x1 - x0 + 1) * TILE, h: (y1 - y0 + 1) * TILE,
+        changes: travels ? changedIn.size : most, seconds: Math.round((t1 - t0) * 10) / 10, travels };
+      const inside = (r: Region) => r.x >= region.x && r.y >= region.y && r.x + r.w <= region.x + region.w && r.y + r.h <= region.y + region.h;
+      if (!travels || !out.some(inside)) out.push(region);
     }
-    out.push({ x: x0 * TILE, y: y0 * TILE, w: (x1 - x0 + 1) * TILE, h: (y1 - y0 + 1) * TILE, changes: n, seconds: Math.round(secs * 10) / 10 });
-  }
+  };
+  join((k) => count[k] >= minChanges && last[k] - first[k] >= minSeconds, false);
+  join((k) => count[k] > 0, true);
   return out.sort((a, b) => b.w * b.h - a.w * a.h);
 }
 
@@ -265,21 +283,21 @@ async function visit(url: string, withStill: boolean, topOnly: boolean): Promise
       if (!on) throw new Error(NOT_READY);
     }
     // Content popping in is normal during a load, so ask for more repeats.
-    await record('while loading', await movingRegions(loadShots, 8, 0.7));
+    await record('while loading', await movingRegions(loadShots, 8, 0.7, 25));
     const stops = [['at the top', 0], ['halfway down', 0.5], ['at the bottom', 1]] as const;
     for (const [when, at] of topOnly ? stops.slice(0, 1) : stops) {
       await page.evaluate(`window.scrollTo({ top: ${at} * (document.documentElement.scrollHeight - innerHeight), behavior: 'instant' })`);
       await page.waitForTimeout(1500);
       await page.evaluate('window.__missed.reset()');
-      let regions = await movingRegions(await watch(HOLD_MS), 3, 1);
+      let regions = await movingRegions(await watch(HOLD_MS), 3, 1, 10);
       if (regions.length) {
         // An ad or picture arriving late also changes a few times, then stops.
         // Look again, and report only what is still moving in the same place.
         await page.waitForTimeout(2000);
         await page.evaluate('window.__missed.reset()');
-        const again = await movingRegions(await watch(HOLD_MS), 3, 1);
-        const settled = regions.filter((a) => !again.some((b) => overlap(a, b)));
-        regions = again.filter((b) => regions.some((a) => overlap(a, b)));
+        const again = await movingRegions(await watch(HOLD_MS), 3, 1, 10);
+        const settled = regions.filter((a) => !again.some((b) => sameMotion(a, b)));
+        regions = again.filter((b) => regions.some((a) => sameMotion(a, b)));
         res.settled += settled.length;
       }
       await record(when, regions);
@@ -325,6 +343,7 @@ async function runSelfTest(): Promise<boolean> {
     '/gif': page('<img id="m" src="/animated.gif" width="60" height="60">'),
     // Over Still's 96px minimum: it deliberately leaves smaller canvases alone.
     '/canvas': page('<canvas id="m" width="160" height="160"></canvas><script>const c=m.getContext("2d");let a=0;(function f(){c.clearRect(0,0,160,160);c.fillRect((a+=2)%150,20,10,10);requestAnimationFrame(f)})()</script>'),
+    '/sliding-bar': page('<div id="m" style="height:16px;width:0;background:#06c"></div><script>let a=0;(function f(){m.style.width=(a+=2)%900+"px";requestAnimationFrame(f)})()</script>'),
     '/frame': page('<iframe src="/script-spinner" width="300" height="200"></iframe>'),
   };
   // Made here because the repo's animated.gif plays once and stops.

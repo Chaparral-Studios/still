@@ -2290,6 +2290,7 @@
 
   function unpinAllStyles() {
     releaseAllNumbers(); // before releaseAllMotion, which clears the shared hold rules
+    releaseAllClassRuns();
     releaseAllMotion();
     try {
       document.querySelectorAll('[data-still-style="pinned"]').forEach((el) => {
@@ -2339,6 +2340,92 @@
       attributeOldValue: true,
       childList: true,        // churn stamps only (see isPlacementWrite)
       characterData: true,
+    });
+  }
+
+  // --- Motion made by swapping classes ---
+  // CSS-in-JS libraries (Emotion, styled-components) turn a per-frame style
+  // into a new CLASS per frame, and step sprites cycle "frame-1", "frame-2"...
+  // The inline style never changes, so nothing above sees it. Found by
+  // tests/motion/find-missed.mts on theguardian.com's fundraising counter.
+  //
+  // Same contract as handleMotionMutation: hold the look while the run lasts,
+  // then go straight to the final state. The look is pinned by a stylesheet
+  // rule and the page keeps its classes. A lone class change is usually a
+  // state change (menu open, tab active), so nothing is held until a run shows.
+  const CLASS_RUN_FRAMES = 3;       // class changes in distinct frames => measure
+  const classRuns = new WeakMap();  // el -> run
+
+  function classMotionLook(el) {
+    const cs = getComputedStyle(el), look = new Map();
+    // The size of an element with text in it follows the text. That is not
+    // motion, and pinning it would clip whatever is written next.
+    const sized = !el.textContent.trim();
+    for (const p of MOTION_PROPS) {
+      if (p === 'transform-origin') continue; // computed from the size
+      if (!sized && (p === 'width' || p === 'height')) continue;
+      look.set(p, cs.getPropertyValue(p));
+    }
+    return look;
+  }
+  function writeClassHold(run) {
+    const sel = '[data-still-class-hold="' + run.id + '"]';
+    holdRules.set(run.id, sel + sel + sel + ' { ' +
+      [...run.held].map(([p, v]) => p + ': ' + v + ' !important').join('; ') + '; }');
+    renderHoldRules();
+  }
+  function endClassRun(el, run) {
+    clearTimeout(run.timer);
+    if (classRuns.get(el) === run) classRuns.delete(el);
+    if (!run.held) return;
+    holdRules.delete(run.id);
+    renderHoldRules();
+    el.removeAttribute('data-still-class-hold');
+  }
+  function handleClassChange(el) {
+    // <html>/<body> classes are page state; holding those holds the whole page.
+    if (!enabled || siteAllowed || !el.style || el === document.documentElement || el === document.body) return;
+    const now = performance.now();
+    let run = classRuns.get(el);
+    // The user's own drag or scroll is what is moving this: let it.
+    if (isDragging(now) || (isScrollingFor(el, now) && !(run && run.held))) {
+      if (run) endClassRun(el, run);
+      return;
+    }
+    if (!run) {
+      run = { frames: 0, lastAt: -Infinity, gap: 0, startedAt: now, look: null, held: null, id: null, timer: null };
+      classRuns.set(el, run);
+    }
+    if (now - run.lastAt < MOTION_FRAME_GAP_MS) return;
+    if (run.lastAt > -Infinity) run.gap = now - run.lastAt;
+    run.lastAt = now;
+    run.frames++;
+    if (!run.held && run.frames >= CLASS_RUN_FRAMES) {
+      const look = classMotionLook(el);
+      if (run.look) {
+        // Hold what was last painted, so taking hold is not itself a step.
+        const moved = [...look].filter(([p, v]) => run.look.has(p) && run.look.get(p) !== v);
+        if (moved.length) {
+          run.held = new Map(moved.map(([p]) => [p, run.look.get(p)]));
+          run.id = 'class' + (++holdSeq);
+          writeClassHold(run);
+          el.setAttribute('data-still-class-hold', run.id);
+        }
+      }
+      run.look = look;
+    } else if (run.held && parseFloat(run.held.get('opacity')) < OPAQUE_ENOUGH && now - run.startedAt >= OPACITY_RESCUE_MS) {
+      run.held.set('opacity', '1'); // as heldValueFor: never keep content invisible
+      writeClassHold(run);
+    }
+    clearTimeout(run.timer);
+    run.timer = setTimeout(() => { endClassRun(el, run); }, run.held
+      ? Math.min(MOTION_SETTLE_MAX_MS, Math.max(MOTION_SETTLE_MS, run.gap * 2.5)) : MOTION_RUN_RESET_MS);
+  }
+  function releaseAllClassRuns() {
+    document.querySelectorAll('[data-still-class-hold]').forEach((el) => {
+      const run = classRuns.get(el);
+      if (run) endClassRun(el, run);
+      el.removeAttribute('data-still-class-hold');
     });
   }
 
@@ -2617,7 +2704,10 @@
         } else if (mutation.type === 'attributes') {
           const target = mutation.target;
           if (mutation.attributeName === 'class') {
-            if (target.getAttribute('class') !== mutation.oldValue) restyled.add(target);
+            if (target.getAttribute('class') !== mutation.oldValue) {
+              if (!restyled.has(target)) handleClassChange(target);
+              restyled.add(target);
+            }
             continue;
           }
           // data-still-off (on <html>) is our disable/allowlist signal to the
