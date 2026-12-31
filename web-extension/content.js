@@ -1320,6 +1320,55 @@
     lastPointerHref = location.href;
   };
   let lastKeyAt = -Infinity;
+  // Is this event on a carousel's previous/next arrow? Such a click asks for
+  // the next picture, never for playback — but the arrow lies on top of the
+  // media, so the "click landed on the video" rule authorized the video under
+  // it, and the slide that moved into that spot (user report 2026-12-31,
+  // instagram.com). Told by geometry, not wording, so it works in any
+  // language: a small control at the left or right edge of a much larger box,
+  // about halfway up. A player's own controls sit in the middle or along the
+  // bottom; a control labelled as playback never counts.
+  // Keep in step with the copy in main-world-patch.js.
+  const ARROW_NOT_RE = /play|pause|watch|video|track|episode|song/i;
+  const ARROW_LABEL_RE = /^(next|prev|previous|go back|back|forward)$|\bslide\b/i;
+  function isCarouselArrow(e) {
+    try {
+      let b = e.composedPath ? e.composedPath()[0] : e.target;
+      if (b && b.nodeType !== 1) b = b.parentElement;
+      b = b && b.closest('button, a, [role="button"]');
+      if (!b) return false;
+      const label = (b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '').trim();
+      if (ARROW_NOT_RE.test(label)) return false;
+      const r = b.getBoundingClientRect();
+      if (!r.width || !r.height || r.width > 80 || r.height > 120) return false;
+      const named = ARROW_LABEL_RE.test(label);
+      for (let p = b.parentElement, i = 0; p && i < 8; p = p.parentElement, i++) {
+        const q = p.getBoundingClientRect();
+        if (q.width < 200 || q.width < r.width * 3) continue;
+        if (q.height < 200 || q.height < r.height * 3) {
+          // A wide, short box is a list row or a control bar, unless the
+          // control says it is an arrow.
+          if (named) continue;
+          return false;
+        }
+        const x = (r.left + r.width / 2 - q.left) / q.width;
+        const y = (r.top + r.height / 2 - q.top) / q.height;
+        return (x < 0.2 || x > 0.8) && y > 0.3 && y < 0.7;
+      }
+    } catch (err) {}
+    return false;
+  }
+  // Moving a carousel along withdraws every earlier permission too: a video
+  // the user played on one slide must not start again by itself when they
+  // come back to it. One that is playing right now is left alone.
+  function noteCarouselMove() {
+    lastPointerAt = -Infinity; lastKeyAt = -Infinity;
+    try {
+      document.querySelectorAll('video[data-still-user-play]').forEach((v) => {
+        if (v.paused) v.removeAttribute('data-still-user-play');
+      });
+    } catch (e) {}
+  }
   // A touch that becomes a scroll is not a tap on what it started over (see
   // the same rule in main-world-patch.js: a flick beginning on a feed video
   // used to authorize its next autoplay). Past tap slop, or once the browser
@@ -1328,11 +1377,14 @@
   let touchX0 = 0, touchY0 = 0;
   const voidPointer = () => { lastPointerX = NaN; lastPointerY = NaN; };
   try {
-    document.addEventListener('pointerdown', (e) => recordPointer(e.clientX, e.clientY),
-      { capture: true, passive: true });
+    document.addEventListener('pointerdown', (e) => {
+      if (isCarouselArrow(e)) { noteCarouselMove(); return; }
+      recordPointer(e.clientX, e.clientY);
+    }, { capture: true, passive: true });
   } catch (e) {}
   try {
     document.addEventListener('touchstart', (e) => {
+      if (isCarouselArrow(e)) { noteCarouselMove(); return; }
       const t = e.touches && e.touches[0];
       recordPointer(t ? t.clientX : 0, t ? t.clientY : 0);
       touchX0 = t ? t.clientX : 0; touchY0 = t ? t.clientY : 0;
@@ -1348,7 +1400,9 @@
   } catch (e) {}
   try {
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') return;
+      // Left/right arrows page through pictures or seek; they never mean "play".
+      if (e.key === 'Escape' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') return;
+      if ((e.key === 'Enter' || e.key === ' ') && isCarouselArrow(e)) { noteCarouselMove(); return; }
       lastKeyAt = performance.now();
     }, { capture: true, passive: true });
   } catch (e) {}
@@ -1401,7 +1455,9 @@
     // the loadstart listener below; readyState 0 is its synchronous twin —
     // `src = ...; v.play()` in one task calls play() before the queued
     // loadstart event has fired.
-    if (location.href === lastPointerHref) return false;
+    // A swipe that changed the URL (Instagram's ?img_index=) is paging through
+    // a carousel, not opening something: a voided point authorizes nothing.
+    if (location.href === lastPointerHref || Number.isNaN(lastPointerX)) return false;
     if (v.__stillLoadstartAt !== undefined && v.__stillLoadstartAt >= lastPointerAt) return true;
     return v.readyState === 0;
   }
@@ -1984,6 +2040,47 @@
     styleSnaps.set(el, snapshotStyle(el));
   }
 
+  // The page took its inline motion values away again. That is the END of a
+  // move, never a frame of one, so it is let through at once instead of being
+  // held like a first write. Holding it broke every carousel that slides with
+  // a transform and then hands over to the scroll position (Instagram's
+  // PolarisHSnapScroll: `transform = ''; scrollLeft = target` in one task):
+  // the old transform stayed on top of the new scroll offset for 50ms, so the
+  // strip jumped one picture too far and then back (user report 2026-12-31;
+  // measured on instagram.com as -920 → -1840 → -920).
+  // The run lives on as a frame counter, so something that switches a value on
+  // and off over and over is still recognised and held.
+  function acceptCleared(el, run, cur, now) {
+    if (now - run.lastFrameAt >= MOTION_FRAME_GAP_MS) {
+      if (run.lastFrameAt !== -Infinity) run.gap = now - run.lastFrameAt;
+      run.lastFrameAt = now;
+      run.frames++;
+    }
+    run.lastAt = now;
+    run.withholding = false; run.provisional = false;
+    run.echo = null; run.clearedAt = undefined;
+    run.virtual.clear(); run.virtualPrev.clear();
+    setPreRun(run, cur);
+    try { el.removeAttribute('data-still-motion'); } catch (e) {}
+    armMotionSettle(el, run);
+  }
+  // The same hand-over while we are holding "no inline value": the page's
+  // clear then changes nothing we can see, except that its `transition` goes
+  // too. On its own that is ambiguous (a page may drop only the transition),
+  // so it counts only if a scroller around the element moved along with it.
+  function clearedByScroll(el, run) {
+    if (run.clearedAt === undefined) return false;
+    return innerScrolls.some((s) => {
+      try { return s.at >= run.clearedAt && s.at - run.clearedAt < 100 && s.node.contains(el); }
+      catch (e) { return false; }
+    });
+  }
+  function settleIfCleared(el, run) {
+    if (motionRuns.get(el) !== run || !run.withholding || !clearedByScroll(el, run)) return false;
+    acceptCleared(el, run, snapshotStyle(el), performance.now());
+    return true;
+  }
+
   // A provisional hold that no run grew out of: apply what the page asked for
   // and keep the run alive, un-withheld, as a frame COUNTER for
   // MOTION_RUN_RESET_MS — a slow ticker (one write every 150ms) still has to
@@ -1991,6 +2088,7 @@
   function landProvisional(el, run) {
     run.timer = null;
     if (motionRuns.get(el) !== run || !run.provisional) return;
+    if (settleIfCleared(el, run)) return;
     if (isScrollingFor(el, performance.now())) { armMotionSettle(el, run); return; } // still scrolling: keep holding
     try {
       for (const [p, [v, prio]] of run.virtual) {
@@ -2111,6 +2209,18 @@
     }
     const withholding = !!(run && run.withholding);
     if (!withholding && !moving.length) { motionRuns.delete(el); return false; }
+    const isCleared = (p) => !cur.get(p);
+    if (run && moving.length) run.clearedAt = undefined;
+    if (moving.length && moving.every(isCleared) && (!run || [...run.props].every(isCleared))) {
+      if (!run || now - run.lastAt > MOTION_RUN_RESET_MS) run = newMotionRun(el, cur, moving, now);
+      acceptCleared(el, run, cur, now);
+      return false;
+    }
+    if (withholding && !moving.length && [...run.props].every(isCleared) &&
+        changed.some((p) => p.startsWith('transition') && isCleared(p))) {
+      run.clearedAt = now;
+      setTimeout(() => settleIfCleared(el, run), 40);
+    }
     // The user is dragging. Hand the element straight back, at the position
     // the page last asked for, or it sticks under their finger. A run that was
     // already being withheld BEFORE the press is not the thing being dragged —

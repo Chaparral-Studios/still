@@ -484,6 +484,44 @@
   var mwPointerAt = -Infinity, mwPointerX = 0, mwPointerY = 0, mwKeyAt = -Infinity;
   var mwPointerHref = '';
   var MW_CLICK_PAD_PX = 40;
+  // Is this event on a carousel's previous/next arrow? Such a click asks for
+  // the next picture, never for playback — but the arrow lies on top of the
+  // media, so the "click landed on the video" rule authorized the video under
+  // it, and the slide that moved into that spot (user report 2026-12-31,
+  // instagram.com). Told by geometry, not wording, so it works in any
+  // language: a small control at the left or right edge of a much larger box,
+  // about halfway up. A player's own controls sit in the middle or along the
+  // bottom; a control labelled as playback never counts.
+  // Keep in step with the copy in content.js.
+  const ARROW_NOT_RE = /play|pause|watch|video|track|episode|song/i;
+  const ARROW_LABEL_RE = /^(next|prev|previous|go back|back|forward)$|\bslide\b/i;
+  function isCarouselArrow(e) {
+    try {
+      let b = e.composedPath ? e.composedPath()[0] : e.target;
+      if (b && b.nodeType !== 1) b = b.parentElement;
+      b = b && b.closest('button, a, [role="button"]');
+      if (!b) return false;
+      const label = (b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '').trim();
+      if (ARROW_NOT_RE.test(label)) return false;
+      const r = b.getBoundingClientRect();
+      if (!r.width || !r.height || r.width > 80 || r.height > 120) return false;
+      const named = ARROW_LABEL_RE.test(label);
+      for (let p = b.parentElement, i = 0; p && i < 8; p = p.parentElement, i++) {
+        const q = p.getBoundingClientRect();
+        if (q.width < 200 || q.width < r.width * 3) continue;
+        if (q.height < 200 || q.height < r.height * 3) {
+          // A wide, short box is a list row or a control bar, unless the
+          // control says it is an arrow.
+          if (named) continue;
+          return false;
+        }
+        const x = (r.left + r.width / 2 - q.left) / q.width;
+        const y = (r.top + r.height / 2 - q.top) / q.height;
+        return (x < 0.2 || x > 0.8) && y > 0.3 && y < 0.7;
+      }
+    } catch (err) {}
+    return false;
+  }
   // A touch that turns into a SCROLL is not a tap on whatever it started
   // over. On a phone every flick begins with a touchstart, and a feed video
   // fills the screen width, so the finger routinely lands on one — and the
@@ -502,6 +540,7 @@
   try {
     document.addEventListener('pointerdown', function (e) {
       if (e.isTrusted === false) return;
+      if (isCarouselArrow(e)) { mwPointerAt = mwKeyAt = -Infinity; return; }
       mwPointerAt = performance.now();
       mwPointerX = e.clientX + window.scrollX; mwPointerY = e.clientY + window.scrollY;
       mwPointerHref = location.href;
@@ -510,6 +549,7 @@
   try {
     document.addEventListener('touchstart', function (e) {
       if (e.isTrusted === false) return;
+      if (isCarouselArrow(e)) { mwPointerAt = mwKeyAt = -Infinity; return; }
       mwPointerAt = performance.now();
       var t = e.touches && e.touches[0];
       if (t) {
@@ -534,7 +574,10 @@
   try {
     document.addEventListener('keydown', function (e) {
       if (e.isTrusted === false) return;
-      if (e.key !== 'Escape') mwKeyAt = performance.now();
+      // Same exclusions as content.js: these never mean "play".
+      if (e.key === 'Escape' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') return;
+      if ((e.key === 'Enter' || e.key === ' ') && isCarouselArrow(e)) { mwPointerAt = mwKeyAt = -Infinity; return; }
+      mwKeyAt = performance.now();
     }, { capture: true, passive: true });
   } catch (e) {}
   try {
@@ -571,6 +614,9 @@
     // gesture recorded" shouldn't happen — fail closed if it somehow does;
     // content.js's own gesture tracker is the second chance.
     if (mwPointerAt === -Infinity && mwKeyAt === -Infinity) return false;
+    // The activation bit may come from an input we deliberately ignore (an
+    // arrow key), so an old recorded gesture must not stand in for it.
+    if (performance.now() - Math.max(mwPointerAt, mwKeyAt) > 5000) return false;
     // Same rule as content.js gestureAuthorizesPlay: a recent key authorizes
     // regardless of a later click elsewhere — a refused play() can't be undone,
     // so this world must never be the stricter of the two.
@@ -590,7 +636,8 @@
     // inserted videos authorized by an unrelated click. readyState 0 is the
     // loadstart rule's synchronous twin — `src = ...; v.play()` in one task
     // calls play() before the queued loadstart event has fired.
-    if (location.href === mwPointerHref) return false;
+    // A swipe that changed the URL is paging, so a voided point never counts.
+    if (location.href === mwPointerHref || mwPointerX !== mwPointerX) return false;
     if (v.__stillMwLoadstartAt !== undefined && v.__stillMwLoadstartAt >= mwPointerAt) return true;
     return v.readyState === 0;
   }
