@@ -115,3 +115,22 @@ test('turning Still off releases a held element', async ({ page }) => {
   const released = await page.evaluate(() => { window.__still.unpinAllStyles(); return !document.querySelector('[data-still-class-hold]'); });
   expect(released).toBe(true);
 });
+
+// One rewrite per element made the browser restyle the page once per element:
+// 300 at once froze a 5,000-element page for over a second.
+test('many elements swapping at once are held with one stylesheet write', async ({ page }) => {
+  await setup(page);
+  const { writes, held } = await page.evaluate(async () => {
+    const els = Array.from({ length: 50 }, () => document.body.appendChild(document.createElement('div')));
+    const frame = () => new Promise(requestAnimationFrame);
+    let writes = 0;
+    const isSheet = (n) => (n.nodeType === 3 ? n.parentNode : n)?.id === '__still-hold';
+    new MutationObserver((list) => {
+      for (const m of list) if (isSheet(m.target)) writes++;
+    }).observe(document.documentElement, { subtree: true, childList: true, characterData: true });
+    for (let i = 0; i < 12; i++) { els.forEach((el) => { el.className = 'f' + (i % 4); }); await frame(); }
+    return { writes, held: document.querySelectorAll('[data-still-class-hold]').length };
+  });
+  expect(held).toBe(50);
+  expect(writes).toBeLessThanOrEqual(2);
+});

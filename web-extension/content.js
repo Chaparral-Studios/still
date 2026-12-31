@@ -2842,6 +2842,7 @@
   // state change (menu open, tab active), so nothing is held until a run shows.
   const CLASS_RUN_FRAMES = 3;       // class changes in distinct frames => measure
   const classRuns = new WeakMap();  // el -> run
+  let classRuleSweep = null;
 
   function classMotionLook(el) {
     const cs = getComputedStyle(el), look = new Map();
@@ -2859,17 +2860,30 @@
     const sel = '[data-still-class-hold="' + run.id + '"]';
     holdRules.set(run.id, sel + sel + sel + ' { ' +
       [...run.held].map(([p, v]) => p + ': ' + v + ' !important').join('; ') + '; }');
-    renderHoldRules();
   }
   function endClassRun(el, run) {
     clearTimeout(run.timer);
     if (classRuns.get(el) === run) classRuns.delete(el);
     if (!run.held) return;
-    holdRules.delete(run.id);
-    renderHoldRules();
+    // Losing the attribute is what releases it. The dead rule goes with the
+    // next render, so a hundred runs ending together do not rewrite the sheet
+    // a hundred times.
     el.removeAttribute('data-still-class-hold');
+    holdRules.delete(run.id);
+    if (!classRuleSweep) classRuleSweep = setTimeout(() => { classRuleSweep = null; renderHoldRules(); }, 0);
   }
-  function handleClassChange(el) {
+  // Every look is read before anything is written: a write between two reads
+  // makes the browser restyle the whole page again for each element.
+  function handleClassChanges(els) {
+    const holds = [];
+    for (const el of els) handleClassChange(el, holds);
+    if (!holds.length) return;
+    for (const [, run] of holds) writeClassHold(run);
+    renderHoldRules();
+    for (const [el, run] of holds) el.setAttribute('data-still-class-hold', run.id);
+  }
+  // Adds [el, run] to `holds` when its hold rule has to be written.
+  function handleClassChange(el, holds) {
     // <html>/<body> classes are page state; holding those holds the whole page.
     if (!enabled || siteAllowed || !el.style || el === document.documentElement || el === document.body) return;
     const now = performance.now();
@@ -2895,14 +2909,13 @@
         if (moved.length) {
           run.held = new Map(moved.map(([p]) => [p, run.look.get(p)]));
           run.id = 'class' + (++holdSeq);
-          writeClassHold(run);
-          el.setAttribute('data-still-class-hold', run.id);
+          holds.push([el, run]);
         }
       }
       run.look = look;
     } else if (run.held && parseFloat(run.held.get('opacity')) < OPAQUE_ENOUGH && now - run.startedAt >= OPACITY_RESCUE_MS) {
       run.held.set('opacity', '1'); // as heldValueFor: never keep content invisible
-      writeClassHold(run);
+      holds.push([el, run]);
     }
     clearTimeout(run.timer);
     run.timer = setTimeout(() => { endClassRun(el, run); }, run.held
@@ -3168,6 +3181,7 @@
     const observer = new MutationObserver((mutations) => {
       let needsScan = false;
       const restyled = new Set(); // added or re-classed: check for GIF backgrounds
+      const reclassed = new Set();
       for (const mutation of mutations) {
         if (mutation.type === 'childList') {
           for (const node of mutation.addedNodes) {
@@ -3192,7 +3206,7 @@
           const target = mutation.target;
           if (mutation.attributeName === 'class') {
             if (target.getAttribute('class') !== mutation.oldValue) {
-              if (!restyled.has(target)) handleClassChange(target);
+              reclassed.add(target);
               restyled.add(target);
             }
             continue;
@@ -3280,6 +3294,7 @@
           }
         }
       }
+      if (reclassed.size) handleClassChanges(reclassed);
       if (restyled.size) checkBackgroundsNow(restyled);
       if (needsScan) scheduleScan();
     });
