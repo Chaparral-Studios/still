@@ -1373,7 +1373,9 @@
     // the loadstart listener below; readyState 0 is its synchronous twin —
     // `src = ...; v.play()` in one task calls play() before the queued
     // loadstart event has fired.
-    if (location.href === lastPointerHref) return false;
+    // A swipe that changed the URL (Instagram's ?img_index=) is paging through
+    // a carousel, not opening something: a voided point authorizes nothing.
+    if (location.href === lastPointerHref || Number.isNaN(lastPointerX)) return false;
     if (v.__stillLoadstartAt !== undefined && v.__stillLoadstartAt >= lastPointerAt) return true;
     return v.readyState === 0;
   }

@@ -561,7 +561,8 @@
     // inserted videos authorized by an unrelated click. readyState 0 is the
     // loadstart rule's synchronous twin — `src = ...; v.play()` in one task
     // calls play() before the queued loadstart event has fired.
-    if (location.href === mwPointerHref) return false;
+    // A swipe that changed the URL is paging, so a voided point never counts.
+    if (location.href === mwPointerHref || mwPointerX !== mwPointerX) return false;
     if (v.__stillMwLoadstartAt !== undefined && v.__stillMwLoadstartAt >= mwPointerAt) return true;
     return v.readyState === 0;
   }

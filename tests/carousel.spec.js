@@ -57,6 +57,15 @@ const page_ = (duration) => `<!doctype html><html><body style="margin:0">
     document.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowRight') go(1); if (e.key === 'ArrowLeft') go(-1);
     });
+    // Finger swipe, as PolarisHSnapScroll does it: follow the finger with a
+    // transform, then slide the rest of the way and hand over to scrollLeft.
+    let x0 = 0, dx = 0, swiping = false;
+    sc.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; dx = 0; });
+    sc.addEventListener('touchmove', (e) => { e.preventDefault(); swiping = true;
+      dx = e.touches[0].clientX - x0;
+      requestAnimationFrame(() => { if (swiping) strip.style.transform = 'translateX(' + dx + 'px)'; });
+    }, { passive: false });
+    sc.addEventListener('touchend', () => { if (swiping) { swiping = false; go(dx < 0 ? 1 : -1); } });
     // Every distinct on-screen strip position, frame by frame.
     window.sample = () => { window.__pos = []; const f = () => {
       const x = Math.round(strip.getBoundingClientRect().x);
@@ -180,4 +189,42 @@ test('clicking the video itself still plays it, and coming back does not', async
   await page.click('#prev');
   await page.waitForTimeout(900);
   expect(await page.evaluate(() => document.getElementById('s1').paused)).toBe(true);
+});
+
+test.describe('on a touch screen', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 468, height: 800 } });
+
+  test('tapping the arrow moves once and plays nothing', async ({ page }) => {
+    await setup(page);
+    await page.tap('#next');
+    await page.waitForTimeout(1200);
+    expect(await positions(page)).toEqual([0, -468]);
+    expect(await played(page, 's1')).toBe(false);
+  });
+
+  test('swiping never goes past the next picture and plays nothing', async ({ page }) => {
+    await setup(page);
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type, x) => cdp.send('Input.dispatchTouchEvent',
+      { type, touchPoints: x === null ? [] : [{ x, y: 234 }] });
+    for (const [end, video] of [[-468, 's1'], [-936, null], [-1404, 's3']]) {
+      await page.evaluate(() => { window.__pos.length = 0; });
+      await touch('touchStart', 380);
+      for (let x = 370; x >= 120; x -= 25) { await touch('touchMove', x); await page.waitForTimeout(16); }
+      await touch('touchEnd', null);
+      await page.waitForTimeout(1200);
+      const pos = await positions(page);
+      expect(pos[pos.length - 1]).toBe(end);
+      expect(Math.min(...pos)).toBe(end); // no overshoot
+      if (video) expect(await played(page, video)).toBe(false);
+    }
+  });
+
+  test('tapping a video still plays it', async ({ page }) => {
+    await setup(page);
+    await page.tap('#next');
+    await page.waitForTimeout(900);
+    await page.touchscreen.tap(234, 234);
+    await page.waitForFunction(() => !document.getElementById('s1').paused, null, { timeout: 3000 });
+  });
 });
