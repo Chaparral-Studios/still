@@ -85,6 +85,7 @@
     {
       "resources": [
         "icons/frozen.svg",
+        "icons/blocked-gif.png",
         "host-rules.json"
       ],
       "matches": [

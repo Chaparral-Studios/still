@@ -11,9 +11,11 @@
    5. Extensionless URLs — HEAD request to check content-type
    6. lockImage() overrides img.src setter to prevent page JS from swapping back
    7. Cancels CSS animations
-   Note: the gif/webp/apng declarativeNetRequest rulesets ship DISABLED — the
+   Note: the bundled gif/webp/apng declarativeNetRequest rulesets ship DISABLED — the
    redirect-to-frozen.svg broke spacer detection (naturalWidth becomes the
-   SVG's dimensions). GIF blocking is CSS pre-hide + JS replacement, here.
+   SVG's dimensions). In Chrome 128+ a dynamic rule in background.js blocks GIFs
+   by content type (see "GIFs blocked at the network"); elsewhere it is CSS
+   pre-hide + JS replacement, here.
    Videos: paused until user-initiated playback (see pauseVideos); gstatic AR
    preview videos are blocked outright (network rule + play() neutering). */
 
@@ -235,8 +237,10 @@
           if (!t || typeof t.getAnimations !== 'function') return;
           try { for (const a of startedAnimations(e)) neutralizeAnimation(a); } catch (err) {}
         }, { capture: true, passive: true });
+        root.addEventListener('load', onImageLoad, { capture: true, passive: true });
       } catch (e) {}
     }
+    stillImagesIn(root);
     if (!shadowRootCovered(root)) {
       try {
         if ('adoptedStyleSheets' in root && typeof CSSStyleSheet === 'function') {
@@ -409,6 +413,7 @@
         // leave the curtain bars permanently pinned at left:100%, since the
         // !important rule keeps overriding the page's inline-style writes.
         document.getElementById('__still-host-rules')?.remove();
+        if (pseudoStillSheet) pseudoStillSheet.disabled = true;
         // Release pinned custom props — the page's own writes resume having
         // effect on its next update (scroll event etc.); no restore needed.
         unpinAllStyles();
@@ -430,6 +435,8 @@
 
   api.runtime.onMessage.addListener((msg) => {
     if (msg.type === 'stateChanged') checkState();
+    if (!enabled || siteAllowed) return;
+    if (msg.type === 'gifBlocked') noteBlockedGif(msg.url);
     if (msg.type === 'animatedURL') {
       flaggedAnimatedURLs.add(msg.url);
       document.querySelectorAll('img').forEach((img) => {
@@ -469,6 +476,8 @@
   // --- Replace image with placeholder ---
 
   function freezeDimensions(img) {
+    // The stand-in's size says nothing about the picture it replaced.
+    if (isBlockedGif(img)) return;
     // Pin the layout box BEFORE swapping src: the placeholder SVG is 100×100
     // intrinsic, so an intrinsically-sized image would reflow (e.g. a
     // 1814×504 hero collapsing to 100×100) and everything below it jumps —
@@ -525,6 +534,219 @@
     img.style.visibility = '';
     lockImage(img);
     sendMsg({ type: 'imageFrozen' });
+  }
+
+  // --- GIFs blocked at the network (Chrome 128+, see background.js) ---
+  // The network rule swaps every GIF for a transparent 8x6 picture, so nothing
+  // here is needed to stop motion. What is left to do is show the GIF's first
+  // frame in its place: GIFs that never move are common on older sites, and
+  // would otherwise be missing.
+  const BLOCKED_GIF_W = 8, BLOCKED_GIF_H = 6;
+  const NETWORK_GIF_RULE = (() => {
+    const m = /Chrome\/(\d+)/.exec(navigator.userAgent);
+    return !!m && Number(m[1]) >= 128;
+  })();
+
+  function isBlockedGif(img) {
+    if (!img.complete || img.naturalWidth !== BLOCKED_GIF_W || img.naturalHeight !== BLOCKED_GIF_H) return false;
+    const src = img.currentSrc || img.src;
+    return /^https?:/i.test(src) && img.__stillNotGif !== src;
+  }
+
+  const withoutHash = (url) => url.replace(/#.*$/, '');
+  const gifStills = new Map();     // url -> Promise<reply>
+  const gifStillSrc = new Map();   // url -> data: URL, once known
+  function gifStill(rawUrl) {
+    const url = withoutHash(rawUrl);
+    let p = gifStills.get(url);
+    if (!p) {
+      p = Promise.resolve()
+        .then(() => api.runtime.sendMessage({ type: 'gifStill', url }))
+        .then((r) => r || { ok: false }, () => ({ ok: false }))
+        .then((r) => {
+          if (r.src) gifStillSrc.set(url, r.src);
+          if (!r.ok) gifStills.delete(url);
+          return r;
+        });
+      gifStills.set(url, p);
+    }
+    return p;
+  }
+
+  function showGifStill(img) {
+    const src = img.currentSrc || img.src;
+    if (img.dataset.still === 'replacing' && img.__stillPending === src) return;
+    img.__stillPending = src;
+    img.dataset.still = 'replacing'; // hidden by our stylesheet meanwhile
+    img.style.visibility = '';
+    gifStill(src).then((r) => {
+      if (img.__stillPending !== src) return;
+      img.__stillPending = null;
+      if (img.dataset.still !== 'replacing') return; // the page moved on
+      if ((img.currentSrc || img.src) !== src) {
+        img.dataset.still = '';
+        processImage(img);
+        return;
+      }
+      if (!enabled || siteAllowed) { img.dataset.still = ''; return; }
+      if (r.ok && !r.gif && isBlockedGif(img)) { // a genuine 8x6 picture
+        img.__stillNotGif = src;
+        img.dataset.still = 'static';
+        return;
+      }
+      if (!r.src) { replaceWithPlaceholder(img); return; }
+      clearPictureSources(img);
+      if (img.srcset) img.srcset = '';
+      img.__stillFrame = r.src;
+      // A page whose CSP forbids data: images can't show it; blank beats a
+      // broken-image icon.
+      img.addEventListener('error', () => {
+        if (img.src === r.src) img.style.visibility = 'hidden';
+      }, { once: true });
+      // Not locked, unlike the placeholder: if the page moves on to another
+      // picture that is fine, because a GIF would be swapped out again.
+      img.src = r.src;
+      img.dataset.still = 'still';
+      if (r.animated) sendMsg({ type: 'imageFrozen' });
+    });
+  }
+
+  // For verdicts that can arrive before the image itself: with the network
+  // rule on, wait for the load so the first frame can be shown, not the icon.
+  function replaceWhenLoaded(img) {
+    if (!NETWORK_GIF_RULE || !/^https?:/i.test(img.currentSrc || img.src)) { replaceWithPlaceholder(img); return; }
+    // Not only blocked ones: a GIF too small for the rule, or answered by the
+    // page's own service worker, still has a first frame worth showing.
+    if (img.complete) { showGifStill(img); return; }
+    const src = img.currentSrc || img.src;
+    img.dataset.still = 'replacing';
+    img.style.visibility = '';
+    const go = () => {
+      if (img.dataset.still !== 'replacing' || (img.currentSrc || img.src) !== src) return;
+      showGifStill(img);
+    };
+    img.addEventListener('load', go, { once: true });
+    img.addEventListener('error', go, { once: true });
+  }
+
+  // Images whose address gives no hint (a .jpg that is really a GIF) and
+  // images inside shadow roots are recognised when they load.
+  function onImageLoad(e) {
+    const img = e.target;
+    if (!enabled || siteAllowed || !img || img.tagName !== 'IMG') return;
+    if (img.dataset.still === 'replaced' || img.dataset.still === 'still') return;
+    if (isBlockedGif(img)) showGifStill(img);
+  }
+  const stillImagesIn = (root) => {
+    root.querySelectorAll('img').forEach((img) => { if (isBlockedGif(img)) showGifStill(img); });
+  };
+
+  // GIFs used by CSS (backgrounds, list markers, ::before and ::after) and by
+  // image buttons and SVG. Looking for where one is used reads the style of
+  // every element, so addresses are collected first and handled together.
+  const CSS_URL_RE = /url\("((?:[^"\\]|\\.)*)"\)/g;
+  const blockedGifs = new Set();
+  let blockedGifTimer = null;
+  function noteBlockedGif(url) {
+    blockedGifs.add(url);
+    scheduleStillPass();
+  }
+  function scheduleStillPass() {
+    if (blockedGifTimer) return;
+    blockedGifTimer = setTimeout(() => { blockedGifTimer = null; showStyleStills(); }, 150);
+  }
+
+  const cssUrls = (value) => [...value.matchAll(CSS_URL_RE)].map((m) => withoutHash(m[1]));
+  // `value` with its GIFs swapped for their first frames, or null while any
+  // of them is unknown.
+  function withStills(value) {
+    let ok = true;
+    const out = value.replace(CSS_URL_RE, (all, raw) => {
+      const url = withoutHash(raw);
+      if (!blockedGifs.has(url) && !GIF_URL_RE.test(all)) return all;
+      const src = gifStillSrc.get(url);
+      if (!src) ok = false;
+      return 'url("' + src + '")';
+    });
+    return ok ? out : null;
+  }
+
+  // Pseudo-elements have no inline style, so theirs are set by rule.
+  const pseudoStillIds = new Map(); // rule body -> id
+  let pseudoStillSheet = null;
+  function setPseudoStill(el, pseudo, prop, value) {
+    const body = pseudo + ' { ' + prop + ': ' + value + ' !important; }';
+    let id = pseudoStillIds.get(body);
+    if (!id) {
+      id = String(pseudoStillIds.size + 1);
+      pseudoStillIds.set(body, id);
+      if (!pseudoStillSheet) {
+        pseudoStillSheet = document.createElement('style');
+        pseudoStillSheet.id = '__still-gif-stills';
+        (document.head || document.documentElement).appendChild(pseudoStillSheet);
+      }
+      pseudoStillSheet.append('[data-still-gif~="' + id + '"]' + body + '\n');
+    }
+    const ids = new Set((el.getAttribute('data-still-gif') || '').split(' ').filter(Boolean));
+    ids.add(id);
+    el.setAttribute('data-still-gif', [...ids].join(' '));
+  }
+
+  async function showStyleStills() {
+    if (!enabled || siteAllowed) return;
+    // Ones shown by an <img> are handled there. Only look for the rest.
+    const shown = new Set();
+    for (const img of document.images) shown.add(withoutHash(img.__stillPending || img.currentSrc || img.src));
+    const wanted = new Set([...blockedGifs].filter((u) => !shown.has(u)));
+    if (!wanted.size) return;
+    const uses = (value) => !!value && value.includes('url(') && cssUrls(value).some((u) => wanted.has(u));
+
+    const hits = []; // [read current value, apply still value, value when found]
+    const visit = (root, pseudos) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (!el.style) continue;
+        if (el.tagName === 'IMG') continue;
+        const attr = el.tagName === 'INPUT' && el.type === 'image' ? 'src'
+          : el.tagName === 'image' ? (el.hasAttribute('href') ? 'href' : 'xlink:href') : null;
+        if (attr && el.getAttribute(attr)) {
+          let url = '';
+          try { url = withoutHash(new URL(el.getAttribute(attr), document.baseURI).href); } catch (e) {}
+          if (wanted.has(url)) {
+            const read = () => el.getAttribute(attr);
+            hits.push([url, read, () => el.setAttribute(attr, gifStillSrc.get(url)), read()]);
+          }
+        }
+        const cs = getComputedStyle(el);
+        for (const prop of ['background-image', 'list-style-image']) {
+          const read = () => getComputedStyle(el).getPropertyValue(prop);
+          const value = cs.getPropertyValue(prop);
+          if (uses(value)) hits.push([value, read, (v) => blockBackground(el, [[prop, v]]), value]);
+        }
+        if (!pseudos) continue;
+        for (const pseudo of ['::before', '::after']) {
+          const ps = getComputedStyle(el, pseudo);
+          if (ps.content === 'none') continue;
+          for (const prop of ['background-image', 'content']) {
+            const read = () => getComputedStyle(el, pseudo).getPropertyValue(prop);
+            const value = ps.getPropertyValue(prop);
+            if (uses(value)) hits.push([value, read, (v) => setPseudoStill(el, pseudo, prop, v), value]);
+          }
+        }
+      }
+    };
+    visit(document, true);
+    for (const root of liveCoveredRoots()) visit(root, false); // our rule can't reach pseudo-elements there
+
+    const needed = new Set();
+    for (const [value] of hits) {
+      for (const u of value.includes('url(') ? cssUrls(value) : [value]) if (wanted.has(u)) needed.add(u);
+    }
+    await Promise.all([...needed].map(gifStill));
+    if (!enabled || siteAllowed) return;
+    for (const [value, read, apply, found] of hits) {
+      const still = value.includes('url(') ? withStills(value) : gifStillSrc.get(value);
+      try { if (still && read() === found) apply(still); } catch (e) {}
+    }
   }
 
   function clearPictureSources(img) {
@@ -904,6 +1126,8 @@
     if (img.dataset.still === 'replaced' || img.dataset.still === 'replacing') return;
 
     const src = img.currentSrc || img.src;
+    if (img.__stillFrame && src === img.__stillFrame) return; // showing its first frame
+    if (isBlockedGif(img)) { showGifStill(img); return; }
 
     // --- Path A: .gif or data:image/gif — replace immediately (always animated) ---
     if (isDefinitelyAnimated(src)) {
@@ -923,6 +1147,7 @@
         img.dataset.still = 'probing';
         img.style.visibility = 'hidden';
         const settle = () => {
+          if (img.dataset.still !== 'probing') return; // handled when it loaded
           // src swapped mid-probe (lazy-load) — the observer deliberately
           // ignores src changes while probing, so decide here against the
           // NEW resource instead of stale evidence about the old one.
@@ -936,8 +1161,8 @@
             img.dataset.still = 'static';
             img.style.visibility = '';
           } else {
-            img.dataset.still = 'replacing';
-            replaceWithPlaceholder(img);
+            img.dataset.still = '';
+            replaceWhenLoaded(img);
           }
         };
         // Batch the reveal: the img is hidden during the probe, so deferring
@@ -954,8 +1179,7 @@
         }, { once: true });
         return;
       }
-      img.dataset.still = 'replacing';
-      replaceWithPlaceholder(img);
+      replaceWhenLoaded(img);
       return;
     }
 
@@ -1019,6 +1243,7 @@
       img.dataset.still = 'probing';
 
       checkAnimationByPartialFetch(src).then((animated) => queueReveal(() => {
+        if (img.dataset.still !== 'probing') return; // handled when it loaded
         // src swapped mid-probe — re-dispatch against the new resource.
         // (Checked at flush time, inside the queued closure, so the batch
         // delay can't reintroduce the stale-verdict race.)
@@ -1043,6 +1268,7 @@
       img.style.visibility = 'hidden';
 
       const apply = (result) => queueReveal(() => {
+        if (img.dataset.still !== 'probing') return; // handled when it loaded
         // src swapped mid-probe (lazy-load placeholder → real image). The
         // old URL's verdict must not be applied: it could replace a now-
         // static image or, worse, mark data-still="static" (visible
@@ -1055,7 +1281,7 @@
           return;
         }
         if (result === 'animated') {
-          replaceWithPlaceholder(img);
+          replaceWhenLoaded(img);
         } else {
           // 'static' or final 'unknown' — fail open (show image). The retry
           // path below already handled the recoverable-unknown case.
@@ -1131,9 +1357,25 @@
         saved.push([prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop), value]);
       }
       el.style.setProperty(prop, value, 'important');
+      // As the browser spells it, so unblockBackground recognises it as ours.
+      saved.find((s) => s[0] === prop)[3] = el.style.getPropertyValue(prop);
     }
     bgBlocked.set(el, saved);
     el.dataset.stillBg = 'blocked';
+  }
+
+  // Put a GIF background's first frame where blockBackground() just put 'none'.
+  function showBackgroundStill(el, value) {
+    const swap = () => {
+      const still = withStills(value);
+      const ours = (bgBlocked.get(el) || []).find((s) => s[0] === 'background-image');
+      if (still && ours && ours[3] === 'none' && el.style.getPropertyValue('background-image') === 'none') {
+        blockBackground(el, [['background-image', still]]);
+      }
+      return !!still;
+    };
+    if (swap()) return;
+    Promise.all(cssUrls(value).filter((u) => /\.gif(\?|$)/i.test(u)).map(gifStill)).then(swap);
   }
 
   function unblockBackground(el) {
@@ -1183,8 +1425,10 @@
         continue;
       }
       bgChecked.add(el);
+      const bg = cs.backgroundImage;
       const props = gifOverrides(el, cs);
       if (props) blockBackground(el, props);
+      if (props && NETWORK_GIF_RULE && GIF_URL_RE.test(bg)) showBackgroundStill(el, bg);
     }
   }
 
@@ -1211,13 +1455,22 @@
     }
     // Our own override hides what the page now wants, so lift it before
     // reading. Nothing paints between here and the writes below.
-    for (const el of els) if (bgBlocked.has(el)) unblockBackground(el);
+    for (const el of els) {
+      if (bgBlocked.has(el)) unblockBackground(el);
+      // The page may no longer want a GIF on this ::before / ::after.
+      if (el.hasAttribute('data-still-gif')) { el.removeAttribute('data-still-gif'); scheduleStillPass(); }
+    }
     const hits = [];
     for (const el of els) {
-      const props = gifOverrides(el, getComputedStyle(el));
-      if (props) hits.push([el, props]);
+      const cs = getComputedStyle(el);
+      const props = gifOverrides(el, cs);
+      if (props) hits.push([el, props, cs.backgroundImage]);
     }
-    for (const [el, props] of hits) { bgChecked.add(el); blockBackground(el, props); }
+    for (const [el, props, bg] of hits) {
+      bgChecked.add(el);
+      blockBackground(el, props);
+      if (NETWORK_GIF_RULE && GIF_URL_RE.test(bg)) showBackgroundStill(el, bg);
+    }
     if (overflow) scheduleScan();
   }
 
@@ -2662,6 +2915,8 @@
             }
             continue;
           }
+          // Our own write of a GIF's first frame.
+          if (target.tagName === 'IMG' && target.__stillFrame && target.src === target.__stillFrame) continue;
           // Re-process on src change unless the image is mid-probe (await'ing
           // load event). In particular, `static` images MUST be re-processed:
           // a lazy-load swap from a 1×1 spacer (marked static) to a real
@@ -2858,6 +3113,7 @@
     if (initialized) return;
     initialized = true;
 
+    document.addEventListener('load', onImageLoad, { capture: true, passive: true });
     scanAll();
     observeMutations();
     observeStyleMutations();

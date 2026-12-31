@@ -31,6 +31,8 @@ Still examines the images and other elements of each page you open, and changes 
 
 Sometimes an image's address does not show whether it is animated. Still then requests that image, usually only its headers or its first few kilobytes, from the site that hosts it. It is an image the page already uses. These requests carry no cookies or sign-in details, and the results are not saved or sent to the developer.
 
+In Chrome, Still blocks GIF images before they reach the page. To show you a still picture instead, it requests the GIF itself from the site that hosts it, in the same way and also without cookies or sign-in details, and keeps only its first frame while the page is open.
+
 ## Sharing
 
 Still does not sell or share any data, and uses no third-party analytics, tracking, or advertising services. Apart from Chrome's own sync, described above, your settings go nowhere.
