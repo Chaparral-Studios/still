@@ -5,6 +5,7 @@
   "scripts": {
     "test": "npx playwright test",
     "test:headed": "npx playwright test --headed",
+    "find-missed": "tsx tests/motion/find-missed.mts --sites tests/motion/watch-sites.txt",
     "convert:ios": "xcrun safari-web-extension-converter web-extension/ --project-location Still/ --app-name Still --bundle-identifier com.jonbaker.still --ios-only --no-open",
     "convert:macos": "xcrun safari-web-extension-converter web-extension/ --project-location StillMac/ --app-name Still --bundle-identifier com.jonbaker.still --macos-only --no-open",
     "convert:all": "xcrun safari-web-extension-converter web-extension/ --project-location StillUniversal/ --app-name Still --bundle-identifier com.jonbaker.still --no-open",
