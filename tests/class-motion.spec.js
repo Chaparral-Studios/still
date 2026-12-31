@@ -1,7 +1,8 @@
 // @ts-check
 // Motion made by giving an element a new class every frame (CSS-in-JS, step
 // sprites). Inline style never changes, so the JS-motion detector cannot see
-// it. Found on theguardian.com's fundraising counter, 2026-12-31.
+// it. Prompted by theguardian.com changing one element's class 166 times
+// during a page load, 2026-12-31.
 const { test, expect } = require('@playwright/test');
 const path = require('path');
 const http = require('http');

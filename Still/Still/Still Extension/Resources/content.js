@@ -2346,8 +2346,9 @@
   // --- Motion made by swapping classes ---
   // CSS-in-JS libraries (Emotion, styled-components) turn a per-frame style
   // into a new CLASS per frame, and step sprites cycle "frame-1", "frame-2"...
-  // The inline style never changes, so nothing above sees it. Found by
-  // tests/motion/find-missed.mts on theguardian.com's fundraising counter.
+  // The inline style never changes, so nothing above sees it. Prompted by
+  // tests/motion/find-missed.mts seeing theguardian.com change one element's
+  // class 166 times during a single page load.
   //
   // Same contract as handleMotionMutation: hold the look while the run lasts,
   // then go straight to the final state. The look is pinned by a stylesheet
