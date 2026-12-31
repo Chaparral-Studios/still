@@ -8,7 +8,8 @@ the Still extension is blocking motion. Nothing ever paints to your display
 
 `find-missed.mts` loads each page with Still on, watches it load, then holds
 still at the top, middle and bottom. It reports every area that keeps changing
-and what is changing it. Frames are compared in memory and never saved, so it
+and what is changing it. Anything found while holding still is looked at a second
+time, so an ad that arrives late and then stops is not reported. Frames are compared in memory and never saved, so it
 produces no recordings or images.
 
 ```bash
