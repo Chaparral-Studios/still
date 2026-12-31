@@ -166,4 +166,19 @@ test.describe('loading indicators', () => {
     expect(await gifFrames(page, '.loader-img',
       `document.getElementById('host').innerHTML = '<div class="loader-img"></div>'`)).toBeGreaterThan(0);
   });
+
+  test('a background the page set after the block survives a later class change', async ({ page }) => {
+    await open(page);
+    const bg = await page.evaluate(async () => {
+      const el = /** @type {any} */ (document.getElementById('plain'));
+      const later = () => new Promise((r) => setTimeout(r, 50));
+      el.style.backgroundImage = 'url(/loader.gif)'; await later();
+      const blocked = getComputedStyle(el).backgroundImage;
+      el.style.backgroundImage = 'url(/static.png)'; await later();
+      el.className = 'finished'; await later();
+      return [blocked, getComputedStyle(el).backgroundImage];
+    });
+    expect(bg[0]).toBe('none');
+    expect(bg[1]).toContain('static.png');
+  });
 });

@@ -354,6 +354,8 @@
         this.getAttribute(name) !== String(value)) {
       if (holdGeometry(this, name, value)) return undefined;
       markSettling(this);
+    } else if (heldValue(this, name) !== undefined) {
+      return undefined; // the withheld value again: writing it now would show it early
     }
     return origSetAttribute.apply(this, arguments);
   };
@@ -363,6 +365,8 @@
         this.getAttributeNS(ns, name) !== String(value)) {
       if (!ns && holdGeometry(this, name, value)) return undefined;
       markSettling(this);
+    } else if (!ns && heldValue(this, name) !== undefined) {
+      return undefined; // see setAttribute
     }
     return origSetAttributeNS.apply(this, arguments);
   };

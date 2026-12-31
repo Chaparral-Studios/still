@@ -209,3 +209,17 @@ test('turning Still off hands the page its own number at once', async ({ page })
   });
   expect(r).toEqual(['0', '7']);
 });
+
+test('a number the page removed and drew again while one was held is not overwritten', async ({ page }) => {
+  await load(page);
+  const text = await page.evaluate(async () => {
+    const el = document.getElementById('five');
+    const later = () => new Promise((r) => setTimeout(r, 30));
+    el.textContent = '6'; await later();
+    el.textContent = ''; await later();
+    el.append('9');
+    await new Promise((r) => setTimeout(r, 1500));
+    return el.textContent;
+  });
+  expect(text).toBe('9');
+});

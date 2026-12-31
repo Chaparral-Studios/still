@@ -1122,13 +1122,13 @@
 
   // Properties we overrode, with the page's inline values, so an element that
   // stops being a loader (class "loading" → "done") gets its own look back.
-  const bgBlocked = new WeakMap(); // el -> [[prop, value, priority], ...]
+  const bgBlocked = new WeakMap(); // el -> [[prop, value, priority, ours], ...]
 
   function blockBackground(el, props) {
     const saved = bgBlocked.get(el) || [];
     for (const [prop, value] of props) {
       if (!saved.some((s) => s[0] === prop)) {
-        saved.push([prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
+        saved.push([prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop), value]);
       }
       el.style.setProperty(prop, value, 'important');
     }
@@ -1137,7 +1137,9 @@
   }
 
   function unblockBackground(el) {
-    for (const [prop, value, priority] of bgBlocked.get(el) || []) {
+    for (const [prop, value, priority, ours] of bgBlocked.get(el) || []) {
+      // The page has written its own value over ours since: that one is newer.
+      if (el.style.getPropertyValue(prop) !== ours || el.style.getPropertyPriority(prop) !== 'important') continue;
       if (value) el.style.setProperty(prop, value, priority);
       else el.style.removeProperty(prop);
     }
@@ -2451,7 +2453,12 @@
   function showNumbers(run) {
     for (const [el, m] of run.members) {
       if (m.overlay) el.setAttribute('data-still-num', m.want);
-      else setNumText(el, m.want);
+      else {
+        // Only replace text we put there. If the page has since drawn something
+        // else (cleared the element, then appended a new number), that is newer.
+        const node = numberTextIn(el.childNodes);
+        if (node && node.data === m.held) node.data = m.want;
+      }
       m.held = m.want;
     }
     run.shownAt = performance.now();

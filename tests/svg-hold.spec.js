@@ -99,4 +99,23 @@ test.describe('SVG geometry updates on a visible element', () => {
     });
     expect(r).toEqual({ before: 1, off: 50, live: 60 });
   });
+
+  test('writing each value twice does not slip it past the hold', async ({ page }) => {
+    const r = await page.evaluate(async () => {
+      const el = window.__els.light;
+      await window.__settle(el);
+      const seen = new Set();
+      for (let n = 10; n < 60; n++) {
+        el.setAttribute('transform', `translate(${n} 0)`);
+        el.setAttributeNS(null, 'transform', `translate(${n} 0)`);
+        el.setAttribute('transform', `translate(${n} 0)`);
+        await new Promise(requestAnimationFrame);
+        seen.add(window.__drawn(el));
+      }
+      await new Promise((r) => setTimeout(r, 450));
+      return { seen: [...seen], final: window.__drawn(el) };
+    });
+    expect(r.seen).toEqual([1]);
+    expect(r.final).toBe(59);
+  });
 });
