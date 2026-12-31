@@ -1099,7 +1099,7 @@
 
   // --- CSS background-image GIF detection ---
 
-  const bgChecked = new WeakSet();
+  let bgChecked = new WeakSet();
 
   // An animated GIF can reach the screen through more than background-image.
   // act.mit.edu's click cursor is a solid green div whose `mask-image` is a
@@ -1107,17 +1107,57 @@
   // check never saw it, and Still showed the animation.
   const GIF_URL_RE = /url\(["']?[^"')]*\.gif(\?[^"')]*)?["']?\)/i;
 
+  // Properties we overrode, with the page's inline values, so an element that
+  // stops being a loader (class "loading" → "done") gets its own look back.
+  const bgBlocked = new WeakMap(); // el -> [[prop, value, priority], ...]
+
+  function blockBackground(el, props) {
+    const saved = bgBlocked.get(el) || [];
+    for (const [prop, value] of props) {
+      if (!saved.some((s) => s[0] === prop)) {
+        saved.push([prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
+      }
+      el.style.setProperty(prop, value, 'important');
+    }
+    bgBlocked.set(el, saved);
+    el.dataset.stillBg = 'blocked';
+  }
+
+  function unblockBackground(el) {
+    for (const [prop, value, priority] of bgBlocked.get(el) || []) {
+      if (value) el.style.setProperty(prop, value, priority);
+      else el.style.removeProperty(prop);
+    }
+    bgBlocked.delete(el);
+    delete el.dataset.stillBg;
+  }
+
+  // Returns the overrides that still this element's GIFs, or null if it has
+  // none. Read-only, so callers can check many elements before writing.
+  function gifOverrides(el, cs) {
+    const isGif = (v) => !!v && v !== 'none' && GIF_URL_RE.test(v);
+    const props = [];
+    if (isGif(cs.backgroundImage)) props.push(['background-image', 'none']);
+    if (isGif(cs.borderImageSource)) props.push(['border-image-source', 'none']);
+    if (isGif(cs.maskImage || cs.webkitMaskImage)) {
+      // Without its mask the element would paint as a solid block of its
+      // background. There is no faithful still version of an animated mask,
+      // so hide an element that is only decoration; one that holds content
+      // keeps its content and loses the mask.
+      props.push(['mask-image', 'none'], ['-webkit-mask-image', 'none']);
+      if (!el.children.length && !el.textContent.trim()) props.push(['visibility', 'hidden']);
+    }
+    return props.length ? props : null;
+  }
+
   function scanBackgroundImages() {
     // querySelectorAll('*') is expensive — limit to elements likely to have bg images
-    const candidates = document.querySelectorAll('div, span, a, section, aside, figure, li, td, button, header, footer, i, p');
+    const candidates = document.querySelectorAll('div, span, a, section, aside, figure, li, td, button, header, footer, i, p, input, textarea, select');
     for (const el of candidates) {
       if (bgChecked.has(el)) continue;
       const cs = getComputedStyle(el);
-      const bg = cs.backgroundImage;
-      const mask = cs.maskImage || cs.webkitMaskImage;
-      const border = cs.borderImageSource;
       const has = (v) => v && v !== 'none';
-      if (!has(bg) && !has(mask) && !has(border)) {
+      if (!has(cs.backgroundImage) && !has(cs.maskImage || cs.webkitMaskImage) && !has(cs.borderImageSource)) {
         // Negative-cache, but only once the page has fully loaded: caching
         // "no image" while stylesheets are still arriving would
         // permanently skip an element whose gif applies late.
@@ -1128,27 +1168,54 @@
         continue;
       }
       bgChecked.add(el);
-      if (has(bg) && GIF_URL_RE.test(bg)) {
-        el.style.setProperty('background-image', 'none', 'important');
-        el.dataset.stillBg = 'blocked';
-      }
-      if (has(border) && GIF_URL_RE.test(border)) {
-        el.style.setProperty('border-image-source', 'none', 'important');
-        el.dataset.stillBg = 'blocked';
-      }
-      if (has(mask) && GIF_URL_RE.test(mask)) {
-        // Without its mask the element would paint as a solid block of its
-        // background. There is no faithful still version of an animated mask,
-        // so hide an element that is only decoration; one that holds content
-        // keeps its content and loses the mask.
-        el.style.setProperty('mask-image', 'none', 'important');
-        el.style.setProperty('-webkit-mask-image', 'none', 'important');
-        if (!el.children.length && !el.textContent.trim()) {
-          el.style.setProperty('visibility', 'hidden', 'important');
-        }
-        el.dataset.stillBg = 'blocked';
+      const props = gifOverrides(el, cs);
+      if (props) blockBackground(el, props);
+    }
+  }
+
+  // Loading spinners (MIT Atlas: `.loader-img { background: url(….gif) }`)
+  // appear exactly while the page is busy, so the idle-time scan above can
+  // arrive after the spinner has already played. Elements that were just added
+  // or restyled are checked here instead, inside the MutationObserver callback,
+  // which runs before the browser paints them. Capped per batch so a huge
+  // insert can't stall the page; whatever is left goes to the idle scan.
+  const BG_BATCH_MAX = 400;
+  function checkBackgroundsNow(roots) {
+    if (!enabled || siteAllowed) return;
+    const els = new Set();
+    let overflow = false;
+    for (const root of roots) {
+      if (!root.isConnected) continue;
+      // Descendants too: `.busy .status { … }` restyles below the changed node.
+      for (const el of [root, ...root.querySelectorAll('*')]) {
+        if (!el.style) continue;
+        bgChecked.delete(el);
+        if (els.size < BG_BATCH_MAX) els.add(el);
+        else overflow = true;
       }
     }
+    // Our own override hides what the page now wants, so lift it before
+    // reading. Nothing paints between here and the writes below.
+    for (const el of els) if (bgBlocked.has(el)) unblockBackground(el);
+    const hits = [];
+    for (const el of els) {
+      const props = gifOverrides(el, getComputedStyle(el));
+      if (props) hits.push([el, props]);
+    }
+    for (const [el, props] of hits) { bgChecked.add(el); blockBackground(el, props); }
+    if (overflow) scheduleScan();
+  }
+
+  // A stylesheet that finishes loading can give any existing element a GIF
+  // background without a DOM mutation. ('load' doesn't bubble, but capture
+  // listeners on document see it.)
+  function watchStylesheetLoads() {
+    document.addEventListener('load', (e) => {
+      const t = e.target;
+      if (!enabled || siteAllowed || !t || t.tagName !== 'LINK') return;
+      bgChecked = new WeakSet();
+      scanBackgroundImages();
+    }, { capture: true, passive: true });
   }
 
   // --- SVG SMIL animation removal ---
@@ -2243,6 +2310,7 @@
         let newV = '';
         try { newV = el.getAttribute('style') || ''; } catch (e) {}
         if (oldV === newV) continue;
+        if (GIF_URL_RE.test(newV) && !GIF_URL_RE.test(oldV)) checkBackgroundsNow([el]);
         const hasVar = oldV.indexOf('--') !== -1 || newV.indexOf('--') !== -1;
         if (!hasVar && !MOTION_PROP_RE.test(oldV) && !MOTION_PROP_RE.test(newV)) continue;
         handleStyleMutation(el, oldV);
@@ -2274,10 +2342,12 @@
   function observeMutations() {
     const observer = new MutationObserver((mutations) => {
       let needsScan = false;
+      const restyled = new Set(); // added or re-classed: check for GIF backgrounds
       for (const mutation of mutations) {
         if (mutation.type === 'childList') {
           for (const node of mutation.addedNodes) {
             if (node.nodeType === Node.ELEMENT_NODE) {
+              restyled.add(node);
               if (node.tagName === 'IMG') {
                 processImage(node);
               } else if (node.tagName === 'VIDEO') {
@@ -2295,6 +2365,10 @@
           }
         } else if (mutation.type === 'attributes') {
           const target = mutation.target;
+          if (mutation.attributeName === 'class') {
+            if (target.getAttribute('class') !== mutation.oldValue) restyled.add(target);
+            continue;
+          }
           // data-still-off (on <html>) is our disable/allowlist signal to the
           // main-world canvas patch — but it lives in the page-visible DOM, so
           // a page script could set it to switch canvas freezing off (or clear
@@ -2375,6 +2449,7 @@
           }
         }
       }
+      if (restyled.size) checkBackgroundsNow(restyled);
       if (needsScan) scheduleScan();
     });
 
@@ -2386,7 +2461,8 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['src', 'srcset', 'poster', 'data-still-canvas', 'data-still-off', 'data-still-on']
+      attributeOldValue: true,
+      attributeFilter: ['class', 'src', 'srcset', 'poster', 'data-still-canvas', 'data-still-off', 'data-still-on']
     });
 
   }
@@ -2526,6 +2602,7 @@
     scanAll();
     observeMutations();
     observeStyleMutations();
+    watchStylesheetLoads();
     installAnimationStartCanceller();
 
     if (document.readyState === 'loading') {
