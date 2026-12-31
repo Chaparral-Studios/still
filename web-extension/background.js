@@ -1,13 +1,15 @@
 /* Still — background service worker
 
-   Three responsibilities:
+   Four responsibilities:
    1. State management (toggle, allowlist, badge)
    2. webRequest header interception (Chrome/Firefox only) —
       detect image/gif Content-Type on extensionless URLs and
       redirect to a 1x1 transparent PNG before the animated
       bytes reach the renderer. Also notifies the content script
       so it knows the URL was animated.
-   3. Settings sync — mirror the toggle and allowlist to storage.sync.
+   3. GIF blocking at the network (Chrome 128+), and the first-frame
+      pictures that content scripts show in their place.
+   4. Settings sync — mirror the toggle and allowlist to storage.sync.
       storage.local stays the copy that everything else reads. */
 
 const api = typeof browser !== 'undefined' ? browser : chrome;
@@ -152,6 +154,7 @@ const syncSettings = () => queueSettings(reconcileSync);
 if (api.storage.onChanged) {
   api.storage.onChanged.addListener((changes, area) => {
     if (area === 'sync') syncSettings();
+    if (area === 'local' && (changes.enabled || changes.allowlist)) syncGifRule();
   });
 }
 if (api.runtime.onStartup) api.runtime.onStartup.addListener(syncSettings);
@@ -168,6 +171,151 @@ api.runtime.onInstalled.addListener(() => {
   });
 });
 
+// --- GIF blocking at the network (Chrome 128+) ---
+// Finding GIFs by scanning the page always misses some: ::before images, odd
+// elements, addresses without ".gif". This rule goes by the response's content
+// type instead, so no GIF reaches the page, wherever it is used. Each one is
+// swapped for icons/blocked-gif.png, a transparent 8x6 picture. The unusual
+// size is how content.js recognises a blocked <img> (BLOCKED_GIF_W/H there);
+// it then asks for the first frame ('gifStill') and shows that.
+//
+// GIFs under 70 bytes pass: those are 1x1 spacers and tracking pixels, which
+// pages measure and which have no room for a visible animation.
+//
+// It is a dynamic rule, not a bundled ruleset, because it must leave allowed
+// sites alone. excludedInitiatorDomains also covers subdomains of an allowed
+// site, where content.js, which matches the exact host, still does its work.
+//
+// Only Chrome 128+ has the responseHeaders condition. The version is checked
+// rather than tried: an engine that ignored the unknown condition would
+// swap out every image on the web.
+const GIF_RULE_ID = 1;
+const BLOCKED_GIF_PATH = '/icons/blocked-gif.png';
+const GIF_RULE_SUPPORTED = (() => {
+  try {
+    const m = /Chrome\/(\d+)/.exec(navigator.userAgent);
+    return !!m && Number(m[1]) >= 128 && !!api.declarativeNetRequest.updateDynamicRules;
+  } catch (e) { return false; }
+})();
+let gifRuleActive = false;
+let gifRuleQueue = Promise.resolve();
+
+function syncGifRule() {
+  if (!GIF_RULE_SUPPORTED) return gifRuleQueue;
+  gifRuleQueue = gifRuleQueue.then(async () => {
+    const { enabled, allowlist } = await storageGet(['enabled', 'allowlist']);
+    const addRules = [];
+    if (enabled !== false) {
+      const condition = {
+        resourceTypes: ['image', 'object'],
+        responseHeaders: [{ header: 'content-type', values: ['image/gif*'] }],
+        excludedResponseHeaders: [{ header: 'content-length', values: ['?', '1?', '2?', '3?', '4?', '5?', '6?'] }],
+      };
+      // One malformed entry would make Chrome refuse the whole rule.
+      const allowed = (allowlist || []).filter((h) => /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(h));
+      if (allowed.length) condition.excludedInitiatorDomains = allowed;
+      addRules.push({
+        id: GIF_RULE_ID, priority: 1, condition,
+        action: { type: 'redirect', redirect: { extensionPath: BLOCKED_GIF_PATH } },
+      });
+    }
+    await api.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [GIF_RULE_ID], addRules });
+    gifRuleActive = addRules.length > 0;
+  }).catch(() => { gifRuleActive = false; }); // content.js still blocks what it finds
+  return gifRuleQueue;
+}
+syncGifRule();
+
+// Tell the page which GIFs were swapped out: a CSS background gives content.js
+// no load event and no size to recognise it by.
+if (GIF_RULE_SUPPORTED && api.webRequest && api.webRequest.onBeforeRedirect) {
+  api.webRequest.onBeforeRedirect.addListener((details) => {
+    if (details.tabId < 0 || !details.redirectUrl.endsWith(BLOCKED_GIF_PATH)) return;
+    try {
+      const sent = api.tabs.sendMessage(details.tabId,
+        { type: 'gifBlocked', url: details.url }, { frameId: details.frameId });
+      if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+    } catch (e) {}
+  }, { urls: ['<all_urls>'], types: ['image'] });
+}
+
+// First frame of a GIF as a still picture. Resolves to
+//   { ok: true, gif: true, src: <data: URL>, animated }
+//   { ok: true, gif: false }   the address doesn't hold a GIF
+//   { ok: false }              couldn't be fetched or decoded
+const STILL_MAX_BYTES = 8 * 1024 * 1024;
+const STILL_CACHE_MAX = 60;
+const stillCache = new Map(); // url -> Promise
+
+// The picture ends up in the page, where the page's own scripts can read it.
+// A public site must not be able to use that to look at devices on the user's
+// network, so those are only fetched for pages on the same host.
+function isPrivateHost(host) {
+  return !host.includes('.') || host.startsWith('[') || /\.(local|internal|lan|home|arpa)\.?$/i.test(host) ||
+    /^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host);
+}
+function mayFetchFor(url, sender) {
+  const host = new URL(url).hostname;
+  if (!isPrivateHost(host)) return true;
+  try { return new URL(sender.origin || sender.url).hostname === host; } catch (e) { return false; }
+}
+
+async function readUpTo(res, max) {
+  const reader = res.body.getReader();
+  const chunks = [];
+  for (let total = 0; total < max;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+  }
+  reader.cancel().catch(() => {});
+  return new Uint8Array(await new Blob(chunks).arrayBuffer());
+}
+
+// Each frame that carries timing starts with a graphic control extension.
+function gifFrameCount(bytes) {
+  let n = 0;
+  for (let i = 0; i < bytes.length - 2 && n < 2; i++) {
+    if (bytes[i] === 0x21 && bytes[i + 1] === 0xF9 && bytes[i + 2] === 0x04) n++;
+  }
+  return n;
+}
+
+async function makeStill(url, sender) {
+  const res = await fetch(url, { credentials: 'omit' });
+  if (!res.ok || !mayFetchFor(res.url || url, sender)) return { ok: false };
+  // The network rule goes by content type, so this does too. Checked before
+  // reading: content.js also asks about pictures that turn out to be photos.
+  if (!/^\s*image\/gif/i.test(res.headers.get('content-type') || '')) {
+    if (res.body) res.body.cancel().catch(() => {});
+    return { ok: true, gif: false };
+  }
+  const bytes = await readUpTo(res, STILL_MAX_BYTES);
+  if (String.fromCharCode(...bytes.subarray(0, 3)) !== 'GIF') return { ok: true, gif: false };
+  const frame = await createImageBitmap(new Blob([bytes], { type: 'image/gif' }));
+  const canvas = new OffscreenCanvas(frame.width, frame.height);
+  canvas.getContext('2d').drawImage(frame, 0, 0);
+  const png = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < png.length; i += 0x8000) bin += String.fromCharCode(...png.subarray(i, i + 0x8000));
+  return { ok: true, gif: true, animated: gifFrameCount(bytes) > 1, src: 'data:image/png;base64,' + btoa(bin) };
+}
+
+function gifStill(url, sender) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url) || !mayFetchFor(url, sender)) {
+    return Promise.resolve({ ok: false });
+  }
+  let p = stillCache.get(url);
+  if (!p) {
+    p = makeStill(url, sender).catch(() => ({ ok: false }));
+    stillCache.set(url, p);
+    p.then((r) => { if (!r.ok) stillCache.delete(url); });
+    if (stillCache.size > STILL_CACHE_MAX) stillCache.delete(stillCache.keys().next().value);
+  }
+  return p;
+}
+
 // --- webRequest: intercept Content-Type headers (Chrome/Firefox) ---
 // Safari MV3 does not support webRequest, so this is a progressive
 // enhancement. The content script's HEAD-request probing is the
@@ -178,6 +326,9 @@ function setupWebRequestInterceptor() {
   if (!api.webRequest || !api.webRequest.onHeadersReceived) return;
 
   const handler = (details) => {
+    // Already swapped out by the network rule
+    if (gifRuleActive) return;
+
     // Only intercept image sub-resource requests
     if (details.type !== 'image') return;
 
@@ -270,6 +421,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         contentType: res.headers.get('content-type') || '',
       }))
       .catch((e) => sendResponse({ ok: false, error: String(e) }));
+    return true; // async response
+  }
+
+  if (msg.type === 'gifStill') {
+    gifStill(msg.url, sender).then(sendResponse);
     return true; // async response
   }
 

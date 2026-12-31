@@ -61,6 +61,10 @@
   or its first few kilobytes, from the site that hosts it. It is an image the
   page already uses. These requests carry no cookies or credentials, and the
   results are not saved or sent to us.</p>
+  <p>In Chrome, versions of Still after 1.12 block GIF images before they reach
+  the page. To show you a still picture instead, they request the GIF itself from
+  the site that hosts it, in the same way and also without cookies or
+  credentials, and keep only its first frame while the page is open.</p>
 
   <h2>Permissions</h2>
   <ul>
@@ -70,8 +74,10 @@
     <li><code>storage</code> — saves and syncs the two settings listed above.</li>
     <li><code>activeTab</code> — lets the toolbar popup show the current site's
       name and its per-site toggle.</li>
-    <li><code>declarativeNetRequest</code> — a static, shipped ruleset that
-      blocks one known class of auto-spinning preview videos.</li>
+    <li><code>declarativeNetRequest</code> — blocks one known
+      class of auto-spinning preview videos before they reach the page. In
+      Chrome, versions of Still after 1.12 also use it to block GIF images,
+      except on sites you allow.</li>
     <li><code>webRequest</code> — reads response content-type headers for image
       requests to identify animated GIFs served without a file extension. Used
       for observation only; nothing is recorded.</li>

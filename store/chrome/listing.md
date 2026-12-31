@@ -125,17 +125,19 @@ on that page.
 **`declarativeNetRequest`**
 
 ```
-Blocks one known class of auto-spinning inline product-preview videos at the
-network layer (a static ruleset shipped with the extension). The rules are
-declarative and static; the extension does not read request data.
+Blocks motion before it reaches the page: one rule swaps GIF images for a blank
+picture bundled with the extension, and one blocks a known class of
+auto-spinning product-preview videos. The GIF rule is updated only to leave out
+sites the user has allowed, or to switch it off with the extension.
 ```
 
 **`webRequest`**
 
 ```
 Observes response Content-Type headers for image sub-resources only, to
-identify animated GIFs served from URLs with no file extension — these cannot
-be classified from the URL alone. This is observation only: no request is
+identify animated GIFs served from URLs with no file extension, and observes
+which GIFs the extension's own rule swapped out, so that the page can show a
+still first frame instead. This is observation only: no request is
 blocked or redirected through this API on Chrome, and no request data is
 stored or transmitted.
 ```
