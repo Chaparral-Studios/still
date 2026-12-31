@@ -1936,15 +1936,21 @@ test.describe('Still — block and replace logic', () => {
       // Identical re-write (React commit replaying props) → must NOT re-hide.
       r.setAttribute('transform', 'translate(5,5)');
       const afterNoop = r.hasAttribute('data-still-svg-settling');
-      // Different value → animation-like, must re-mark.
+      // Different value on an element already shown → withheld, NOT hidden
+      // again (re-hiding made live charts blink); it lands after the pause.
       r.setAttribute('transform', 'translate(9,9)');
       const afterRealChange = r.hasAttribute('data-still-svg-settling');
-      return { afterChange, afterSettle, afterNoop, afterRealChange };
+      const drawnWhileHeld = r.transform.baseVal[0].matrix.e;
+      await sleep(400);
+      const drawnAfter = r.transform.baseVal[0].matrix.e;
+      return { afterChange, afterSettle, afterNoop, afterRealChange, drawnWhileHeld, drawnAfter };
     });
     expect(result.afterChange).toBe(true);
     expect(result.afterSettle).toBe(false);
     expect(result.afterNoop).toBe(false);
-    expect(result.afterRealChange).toBe(true);
+    expect(result.afterRealChange).toBe(false);
+    expect(result.drawnWhileHeld).toBe(5);
+    expect(result.drawnAfter).toBe(9);
   });
 
   test('probe reads only the response prefix when the server ignores Range', async ({ page }) => {
