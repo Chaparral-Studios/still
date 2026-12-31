@@ -1,29 +1,48 @@
 # Privacy Policy — Still
 
-**Last updated: March 24, 2026**
+**Last updated: December 27, 2026**
 
-Still is a Safari extension that blocks animated images and motion effects in your browser.
+Still is a browser extension for Chrome and Safari that stops animated images, autoplaying video, and other motion on web pages.
 
-## Data Collection
+## Summary
 
-Still does not collect, transmit, or store any personal data. The extension runs entirely on your device.
+Still sends nothing to its developer. It has no analytics, no accounts, no advertising, and no server of its own. Your browsing is not recorded.
 
-## What the Extension Accesses
+## What Still saves
 
-Still reads web page content solely to detect and block animated images (GIF, WebP, APNG), autoplay videos, CSS transitions, and SVG animations. This processing happens locally on your device and no page content is sent to any server.
+Still saves only settings you chose:
 
-## Storage
+- Whether Still is turned on or off.
+- The list of websites where you have allowed animation.
 
-Still uses your browser's local storage to save your preferences (enabled/disabled state and per-site allowlist). This data never leaves your device.
+These are kept in your browser's extension storage, along with a small record of what has already been synced.
 
-## Third-Party Services
+**In Chrome**, if you are signed in and syncing, Chrome also saves these two settings to your Google Account and copies them to your other browsers signed in to that account. Google handles that data under the [Google Privacy Policy](https://policies.google.com/privacy). The developer of Still cannot see it. If you don't sync Chrome, the settings stay on your device.
 
-Still does not use any third-party analytics, tracking, or advertising services.
+**In Safari**, the settings stay on your device.
 
-## Contact
+You can remove a site from the list at any time with the switch in Still's popup. Uninstalling Still removes the settings from that browser. You can delete synced data from your Google Account at https://chrome.google.com/sync.
 
-If you have questions about this privacy policy, please open an issue at https://github.com/Chaparral-Studios/still
+## What Still does on the pages you visit
+
+Still examines the images and other elements of each page you open, and changes them so they do not move. This happens in your browser while the page is open. Page content is not saved or sent anywhere.
+
+## Network requests
+
+Sometimes an image's address does not show whether it is animated. Still then requests that image, usually only its headers or its first few kilobytes, from the site that hosts it. It is an image the page already uses. These requests carry no cookies or sign-in details, and the results are not saved or sent to the developer.
+
+## Sharing
+
+Still does not sell or share any data, and uses no third-party analytics, tracking, or advertising services. Apart from Chrome's own sync, described above, your settings go nowhere.
+
+## Children
+
+Still is not directed at children and collects no information from anyone.
 
 ## Changes
 
-Any changes to this privacy policy will be posted to this page.
+Any changes to this policy will be posted on this page with a new date.
+
+## Contact
+
+Questions: https://github.com/Chaparral-Studios/still/issues

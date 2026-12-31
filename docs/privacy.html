@@ -26,21 +26,28 @@
 </head>
 <body>
   <h1>Privacy Policy — Still</h1>
-  <div class="updated">Last updated: 14 August 2026</div>
+  <div class="updated">Last updated: 27 December 2026</div>
 
-  <p><strong>Still does not collect any data.</strong> It has no analytics, no
-  accounts, no telemetry, and no server of its own. Nothing you browse is
-  recorded, and nothing leaves your browser.</p>
+  <p><strong>Still sends nothing to its developer.</strong> It has no analytics,
+  no accounts, no advertising, and no server of its own. Your browsing is not
+  recorded.</p>
 
   <h2>What is stored</h2>
-  <p>Two pieces of information are saved locally in your browser's extension
-  storage, both of them settings you chose:</p>
+  <p>Still saves only settings you chose, in your browser's extension storage,
+  along with a small record of what has already been synced:</p>
   <ul>
     <li>Whether Still is turned on or off.</li>
     <li>The list of websites you have chosen to allow animations on.</li>
   </ul>
-  <p>This data stays on your device. It is not transmitted anywhere, and it is
-  removed when you uninstall the extension.</p>
+  <p><strong>In Chrome</strong>, if you are signed in and syncing, Chrome also
+  saves these two settings to your Google Account and copies them to your other
+  browsers signed in to that account. Google handles that data under the
+  <a href="https://policies.google.com/privacy">Google Privacy Policy</a>. The
+  developer of Still cannot see it. If you don't sync Chrome, the settings stay
+  on your device. <strong>In Safari</strong>, they stay on your device.</p>
+  <p>Uninstalling Still removes the settings from that browser. You can delete
+  synced data from your Google Account at
+  <a href="https://chrome.google.com/sync">chrome.google.com/sync</a>.</p>
 
   <h2>What Still does on the pages you visit</h2>
   <p>To stop animations, Still runs a script on the pages you open. That script
@@ -50,17 +57,17 @@
 
   <h2>Network requests Still makes</h2>
   <p>Still sometimes needs to know whether an image is animated when the URL
-  alone does not say. To find out, it requests the first few kilobytes of that
-  image — the same image the page was already loading — and checks the file for
-  animation markers. These requests go only to the site hosting the image, carry
-  no cookies or credentials, and are never sent to us or to any third party.</p>
+  alone does not say. To find out, it requests that image, usually only its headers
+  or its first few kilobytes, from the site that hosts it. It is an image the
+  page already uses. These requests carry no cookies or credentials, and the
+  results are not saved or sent to us.</p>
 
   <h2>Permissions</h2>
   <ul>
     <li><code>host_permissions</code> (all sites) — motion triggers are not
       limited to a known list of sites, so the script must be able to run
       wherever you read.</li>
-    <li><code>storage</code> — saves the two settings listed above.</li>
+    <li><code>storage</code> — saves and syncs the two settings listed above.</li>
     <li><code>activeTab</code> — lets the toolbar popup show the current site's
       name and its per-site toggle.</li>
     <li><code>declarativeNetRequest</code> — a static, shipped ruleset that

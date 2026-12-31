@@ -255,6 +255,71 @@
     'x1', 'y1', 'x2', 'y2',
   ]);
 
+  // --- Holding an SVG element that is already on screen ---
+  // Hiding suits a chart's first draw: it appears once, finished. It is wrong
+  // for an element that has already been shown. A clock hand or live chart
+  // that changes every 350ms-1s was hidden for SETTLE_MS on every change, so
+  // Still itself made it blink on and off several times a second. Once an
+  // element has settled, later geometry writes are WITHHELD instead: the last
+  // still picture stays up, the page reads back the values it asked for, and
+  // the newest values land in one step when the writes pause. Writes that
+  // never pause leave the picture frozen.
+  const svgSettled = new WeakSet();  // elements shown at least once
+  const svgHeld = new Map();         // el -> { attrs: Map(name -> value), timer }
+  const origGetAttribute = Element.prototype.getAttribute;
+  const origGetAttributeNS = Element.prototype.getAttributeNS;
+  const origRemoveAttribute = Element.prototype.removeAttribute;
+  const origRemoveAttributeNS = Element.prototype.removeAttributeNS;
+
+  function landHeld(el) {
+    const h = svgHeld.get(el);
+    if (!h) return;
+    svgHeld.delete(el);
+    clearTimeout(h.timer);
+    h.attrs.forEach(function (v, name) {
+      try { origSetAttribute.call(el, name, v); } catch (e) {}
+    });
+  }
+  function holdGeometry(el, name, value) {
+    if (!svgSettled.has(el) || svgSettleTimers.has(el) || !el.ownerSVGElement ||
+        !el.isConnected || stillOff()) {
+      landHeld(el); // never leave an older value waiting behind a direct write
+      return false;
+    }
+    let h = svgHeld.get(el);
+    if (!h) { h = { attrs: new Map(), timer: null }; svgHeld.set(el, h); }
+    h.attrs.set(name, String(value));
+    clearTimeout(h.timer);
+    h.timer = setTimeout(function () { landHeld(el); }, SETTLE_MS);
+    return true;
+  }
+  // The value the page last asked for, or undefined when nothing is withheld.
+  function heldValue(el, name) {
+    if (!svgHeld.size) return undefined;
+    const h = svgHeld.get(el);
+    return h ? h.attrs.get(String(name)) : undefined;
+  }
+  function dropHeld(el, name) {
+    const h = svgHeld.size ? svgHeld.get(el) : null;
+    if (h) h.attrs.delete(String(name));
+  }
+  Element.prototype.getAttribute = function (name) {
+    const v = heldValue(this, name);
+    return v !== undefined ? v : origGetAttribute.apply(this, arguments);
+  };
+  Element.prototype.getAttributeNS = function (ns, name) {
+    const v = ns ? undefined : heldValue(this, name);
+    return v !== undefined ? v : origGetAttributeNS.apply(this, arguments);
+  };
+  Element.prototype.removeAttribute = function (name) {
+    dropHeld(this, name);
+    return origRemoveAttribute.apply(this, arguments);
+  };
+  Element.prototype.removeAttributeNS = function (ns, name) {
+    if (!ns) dropHeld(this, name);
+    return origRemoveAttributeNS.apply(this, arguments);
+  };
+
   function markSettling(el) {
     origSetAttribute.call(el, 'data-still-svg-settling', '');
     // ownerSVGElement mirrors the CSS rule's `svg [data-still-svg-settling]`
@@ -272,6 +337,7 @@
     const t = setTimeout(() => {
       el.removeAttribute('data-still-svg-settling');
       svgSettleTimers.delete(el);
+      svgSettled.add(el);
       unhideShadowEl(el);
     }, SETTLE_MS);
     svgSettleTimers.set(el, t);
@@ -286,7 +352,10 @@
   Element.prototype.setAttribute = function (name, value) {
     if (this instanceof SVGElement && GEOM_ATTRS.has(name) &&
         this.getAttribute(name) !== String(value)) {
+      if (holdGeometry(this, name, value)) return undefined;
       markSettling(this);
+    } else if (heldValue(this, name) !== undefined) {
+      return undefined; // the withheld value again: writing it now would show it early
     }
     return origSetAttribute.apply(this, arguments);
   };
@@ -294,7 +363,10 @@
   Element.prototype.setAttributeNS = function (ns, name, value) {
     if (this instanceof SVGElement && GEOM_ATTRS.has(name) &&
         this.getAttributeNS(ns, name) !== String(value)) {
+      if (!ns && holdGeometry(this, name, value)) return undefined;
       markSettling(this);
+    } else if (!ns && heldValue(this, name) !== undefined) {
+      return undefined; // see setAttribute
     }
     return origSetAttributeNS.apply(this, arguments);
   };
@@ -306,7 +378,9 @@
   function installSvgOffObserver() {
     try {
       new MutationObserver(function () {
-        if (stillOff()) Array.from(shadowHidden).forEach(unhideShadowEl);
+        if (!stillOff()) return;
+        Array.from(shadowHidden).forEach(unhideShadowEl);
+        Array.from(svgHeld.keys()).forEach(landHeld);
       }).observe(document.documentElement, {
         attributes: true, attributeFilter: ['data-still-off'],
       });
@@ -323,6 +397,7 @@
   try {
     window.__stillSvg = {
       shadowHiddenCount: function () { return shadowHidden.size; },
+      heldCount: function () { return svgHeld.size; },
     };
   } catch (e) {}
 
@@ -763,7 +838,11 @@
           if (!stillOn()) return;
           const t = e.target;
           if (!t || typeof t.getAnimations !== 'function') return;
-          try { t.getAnimations().forEach(mwNeutralizeAnimation); } catch (err) {}
+          // See startedAnimations in content.js: ::before/::after need subtree.
+          try {
+            t.getAnimations(e.pseudoElement ? { subtree: true } : undefined)
+              .forEach(mwNeutralizeAnimation);
+          } catch (err) {}
         }, true);
       } catch (e) {}
     }

@@ -1,12 +1,14 @@
 /* Still — background service worker
 
-   Two responsibilities:
+   Three responsibilities:
    1. State management (toggle, allowlist, badge)
    2. webRequest header interception (Chrome/Firefox only) —
       detect image/gif Content-Type on extensionless URLs and
       redirect to a 1x1 transparent PNG before the animated
       bytes reach the renderer. Also notifies the content script
-      so it knows the URL was animated. */
+      so it knows the URL was animated.
+   3. Settings sync — mirror the toggle and allowlist to storage.sync.
+      storage.local stays the copy that everything else reads. */
 
 const api = typeof browser !== 'undefined' ? browser : chrome;
 
@@ -53,15 +55,116 @@ function safeSendMessage(tabId, msg) {
   } catch (e) {}
 }
 
+// --- Settings sync ---
+// Each allowed site is its own storage.sync key ("allow:<host>"), so sites
+// allowed in two profiles at once both survive, and no single item can reach
+// the 8KB limit. Content scripts keep reading storage.local, which answers
+// faster and works when sync is off.
+//
+// Two bookkeeping keys live in storage.local:
+//   syncedHosts   the allowlist as of the last successful sync. Comparing both
+//                 sides against it tells "added here" from "removed there".
+//   enabledDirty  the user flipped the toggle here and it isn't pushed yet.
+//
+// Open tabs are not told about a change that arrives from another profile: it
+// applies on their next load, so motion never starts on a page being read.
+
+const SYNC_HOST_PREFIX = 'allow:';
+
+// Resolves to null when the call failed. Failure must stay distinguishable
+// from "empty", which would read as every site having been removed.
+function syncCall(method, arg) {
+  return new Promise((resolve) => {
+    try {
+      const result = api.storage.sync[method](arg, (r) => {
+        resolve(api.runtime.lastError ? null : (r || {}));
+      });
+      if (result && typeof result.then === 'function') {
+        result.then((r) => resolve(r || {}), () => resolve(null));
+      }
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+// Settings updates are read-modify-write, so run them one at a time.
+let settingsQueue = Promise.resolve();
+function queueSettings(task) {
+  const run = settingsQueue.then(task);
+  settingsQueue = run.catch(() => {});
+  return run;
+}
+
+async function reconcileSync() {
+  const remote = await syncCall('get', null);
+  if (!remote) return;
+  const local = await storageGet(['enabled', 'allowlist', 'syncedHosts', 'enabledDirty']);
+
+  const here = new Set(local.allowlist || []);
+  const base = new Set(local.syncedHosts || []);
+  const there = new Set(Object.keys(remote)
+    .filter((k) => k.startsWith(SYNC_HOST_PREFIX))
+    .map((k) => k.slice(SYNC_HOST_PREFIX.length)));
+
+  const addedHere = [...here].filter((h) => !base.has(h) && !there.has(h));
+  const removedHere = [...base].filter((h) => !here.has(h) && there.has(h));
+  const addedThere = [...there].filter((h) => !base.has(h) && !here.has(h));
+  const removedThere = [...base].filter((h) => !there.has(h) && here.has(h));
+
+  const update = {};
+  if (addedThere.length || removedThere.length) {
+    addedThere.forEach((h) => here.add(h));
+    removedThere.forEach((h) => here.delete(h));
+    update.allowlist = [...here];
+  }
+
+  // A profile's existing on/off state is only pushed once the user flips it,
+  // so installing this version can't switch Still off in other profiles.
+  const enabled = local.enabled !== false;
+  if (local.enabledDirty) {
+    if (remote.enabled === enabled || await syncCall('set', { enabled })) {
+      update.enabledDirty = false;
+    }
+  } else if (typeof remote.enabled === 'boolean' && remote.enabled !== enabled) {
+    update.enabled = remote.enabled;
+  }
+
+  // Record only what sync accepted; anything it refused is retried next time.
+  if (addedHere.length) {
+    const items = {};
+    addedHere.forEach((h) => { items[SYNC_HOST_PREFIX + h] = true; });
+    if (await syncCall('set', items)) addedHere.forEach((h) => there.add(h));
+  }
+  if (removedHere.length &&
+      await syncCall('remove', removedHere.map((h) => SYNC_HOST_PREFIX + h))) {
+    removedHere.forEach((h) => there.delete(h));
+  }
+  if (there.size !== base.size || [...there].some((h) => !base.has(h))) {
+    update.syncedHosts = [...there];
+  }
+
+  if (Object.keys(update).length) await storageSet(update);
+}
+
+const syncSettings = () => queueSettings(reconcileSync);
+
+if (api.storage.onChanged) {
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area === 'sync') syncSettings();
+  });
+}
+if (api.runtime.onStartup) api.runtime.onStartup.addListener(syncSettings);
+
 // --- Initialize default state ---
 api.runtime.onInstalled.addListener(() => {
-  storageGet(['enabled', 'allowlist']).then((result) => {
-    if (result.enabled === undefined) {
-      storageSet({ enabled: true });
-    }
-    if (!result.allowlist) {
-      storageSet({ allowlist: [] });
-    }
+  queueSettings(async () => {
+    const result = await storageGet(['enabled', 'allowlist']);
+    const defaults = {};
+    if (result.enabled === undefined) defaults.enabled = true;
+    if (!result.allowlist) defaults.allowlist = [];
+    if (Object.keys(defaults).length) await storageSet(defaults);
+    await reconcileSync();
   });
 });
 
@@ -233,31 +336,32 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'toggleSite') {
-    storageGet(['allowlist']).then((result) => {
+    queueSettings(async () => {
+      const result = await storageGet(['allowlist']);
       const allowlist = result.allowlist || [];
-      const host = msg.host;
-      const idx = allowlist.indexOf(host);
+      const idx = allowlist.indexOf(msg.host);
       if (idx === -1) {
-        allowlist.push(host);
+        allowlist.push(msg.host);
       } else {
         allowlist.splice(idx, 1);
       }
-      storageSet({ allowlist }).then(() => {
-        notifyContentScript(msg.tabId);
-        sendResponse({ allowlist });
-      });
+      await storageSet({ allowlist });
+      notifyContentScript(msg.tabId);
+      sendResponse({ allowlist });
     });
+    syncSettings();
     return true;
   }
 
   if (msg.type === 'toggleEnabled') {
-    storageGet(['enabled']).then((result) => {
+    queueSettings(async () => {
+      const result = await storageGet(['enabled']);
       const newState = !(result.enabled !== false);
-      storageSet({ enabled: newState }).then(() => {
-        notifyContentScript(msg.tabId);
-        sendResponse({ enabled: newState });
-      });
+      await storageSet({ enabled: newState, enabledDirty: true });
+      notifyContentScript(msg.tabId);
+      sendResponse({ enabled: newState });
     });
+    syncSettings();
     return true;
   }
 });

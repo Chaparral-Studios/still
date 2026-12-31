@@ -233,7 +233,7 @@
           if (!enabled || siteAllowed) return;
           const t = e.target;
           if (!t || typeof t.getAnimations !== 'function') return;
-          try { for (const a of t.getAnimations()) neutralizeAnimation(a); } catch (err) {}
+          try { for (const a of startedAnimations(e)) neutralizeAnimation(a); } catch (err) {}
         }, { capture: true, passive: true });
       } catch (e) {}
     }
@@ -363,11 +363,24 @@
 
   // --- State ---
 
+  // The site this frame belongs to, for the allowlist. blob:, data:, srcdoc
+  // and about:blank frames have no hostname of their own, so they follow the
+  // nearest ancestor that has one: allowing a site must allow these too.
+  function siteHost() {
+    if (location.hostname) return location.hostname;
+    try {
+      for (const origin of location.ancestorOrigins || []) {
+        if (origin && origin !== 'null') return new URL(origin).hostname;
+      }
+    } catch (e) {}
+    return '';
+  }
+
   function checkState() {
     storageGet(['enabled', 'allowlist']).then((result) => {
       enabled = result.enabled !== false;
       const allowlist = result.allowlist || [];
-      siteAllowed = allowlist.includes(location.hostname);
+      siteAllowed = allowlist.includes(siteHost());
 
       // Signal the main-world patch (canvas freezing lives there and has no
       // storage access). Setting this on <html> makes it skip new freezes and,
@@ -1099,7 +1112,7 @@
 
   // --- CSS background-image GIF detection ---
 
-  const bgChecked = new WeakSet();
+  let bgChecked = new WeakSet();
 
   // An animated GIF can reach the screen through more than background-image.
   // act.mit.edu's click cursor is a solid green div whose `mask-image` is a
@@ -1107,17 +1120,59 @@
   // check never saw it, and Still showed the animation.
   const GIF_URL_RE = /url\(["']?[^"')]*\.gif(\?[^"')]*)?["']?\)/i;
 
+  // Properties we overrode, with the page's inline values, so an element that
+  // stops being a loader (class "loading" → "done") gets its own look back.
+  const bgBlocked = new WeakMap(); // el -> [[prop, value, priority, ours], ...]
+
+  function blockBackground(el, props) {
+    const saved = bgBlocked.get(el) || [];
+    for (const [prop, value] of props) {
+      if (!saved.some((s) => s[0] === prop)) {
+        saved.push([prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop), value]);
+      }
+      el.style.setProperty(prop, value, 'important');
+    }
+    bgBlocked.set(el, saved);
+    el.dataset.stillBg = 'blocked';
+  }
+
+  function unblockBackground(el) {
+    for (const [prop, value, priority, ours] of bgBlocked.get(el) || []) {
+      // The page has written its own value over ours since: that one is newer.
+      if (el.style.getPropertyValue(prop) !== ours || el.style.getPropertyPriority(prop) !== 'important') continue;
+      if (value) el.style.setProperty(prop, value, priority);
+      else el.style.removeProperty(prop);
+    }
+    bgBlocked.delete(el);
+    delete el.dataset.stillBg;
+  }
+
+  // Returns the overrides that still this element's GIFs, or null if it has
+  // none. Read-only, so callers can check many elements before writing.
+  function gifOverrides(el, cs) {
+    const isGif = (v) => !!v && v !== 'none' && GIF_URL_RE.test(v);
+    const props = [];
+    if (isGif(cs.backgroundImage)) props.push(['background-image', 'none']);
+    if (isGif(cs.borderImageSource)) props.push(['border-image-source', 'none']);
+    if (isGif(cs.maskImage || cs.webkitMaskImage)) {
+      // Without its mask the element would paint as a solid block of its
+      // background. There is no faithful still version of an animated mask,
+      // so hide an element that is only decoration; one that holds content
+      // keeps its content and loses the mask.
+      props.push(['mask-image', 'none'], ['-webkit-mask-image', 'none']);
+      if (!el.children.length && !el.textContent.trim()) props.push(['visibility', 'hidden']);
+    }
+    return props.length ? props : null;
+  }
+
   function scanBackgroundImages() {
     // querySelectorAll('*') is expensive — limit to elements likely to have bg images
-    const candidates = document.querySelectorAll('div, span, a, section, aside, figure, li, td, button, header, footer, i, p');
+    const candidates = document.querySelectorAll('div, span, a, section, aside, figure, li, td, button, header, footer, i, p, input, textarea, select');
     for (const el of candidates) {
       if (bgChecked.has(el)) continue;
       const cs = getComputedStyle(el);
-      const bg = cs.backgroundImage;
-      const mask = cs.maskImage || cs.webkitMaskImage;
-      const border = cs.borderImageSource;
       const has = (v) => v && v !== 'none';
-      if (!has(bg) && !has(mask) && !has(border)) {
+      if (!has(cs.backgroundImage) && !has(cs.maskImage || cs.webkitMaskImage) && !has(cs.borderImageSource)) {
         // Negative-cache, but only once the page has fully loaded: caching
         // "no image" while stylesheets are still arriving would
         // permanently skip an element whose gif applies late.
@@ -1128,27 +1183,54 @@
         continue;
       }
       bgChecked.add(el);
-      if (has(bg) && GIF_URL_RE.test(bg)) {
-        el.style.setProperty('background-image', 'none', 'important');
-        el.dataset.stillBg = 'blocked';
-      }
-      if (has(border) && GIF_URL_RE.test(border)) {
-        el.style.setProperty('border-image-source', 'none', 'important');
-        el.dataset.stillBg = 'blocked';
-      }
-      if (has(mask) && GIF_URL_RE.test(mask)) {
-        // Without its mask the element would paint as a solid block of its
-        // background. There is no faithful still version of an animated mask,
-        // so hide an element that is only decoration; one that holds content
-        // keeps its content and loses the mask.
-        el.style.setProperty('mask-image', 'none', 'important');
-        el.style.setProperty('-webkit-mask-image', 'none', 'important');
-        if (!el.children.length && !el.textContent.trim()) {
-          el.style.setProperty('visibility', 'hidden', 'important');
-        }
-        el.dataset.stillBg = 'blocked';
+      const props = gifOverrides(el, cs);
+      if (props) blockBackground(el, props);
+    }
+  }
+
+  // Loading spinners (MIT Atlas: `.loader-img { background: url(….gif) }`)
+  // appear exactly while the page is busy, so the idle-time scan above can
+  // arrive after the spinner has already played. Elements that were just added
+  // or restyled are checked here instead, inside the MutationObserver callback,
+  // which runs before the browser paints them. Capped per batch so a huge
+  // insert can't stall the page; whatever is left goes to the idle scan.
+  const BG_BATCH_MAX = 400;
+  function checkBackgroundsNow(roots) {
+    if (!enabled || siteAllowed) return;
+    const els = new Set();
+    let overflow = false;
+    for (const root of roots) {
+      if (!root.isConnected) continue;
+      // Descendants too: `.busy .status { … }` restyles below the changed node.
+      for (const el of [root, ...root.querySelectorAll('*')]) {
+        if (!el.style) continue;
+        bgChecked.delete(el);
+        if (els.size < BG_BATCH_MAX) els.add(el);
+        else overflow = true;
       }
     }
+    // Our own override hides what the page now wants, so lift it before
+    // reading. Nothing paints between here and the writes below.
+    for (const el of els) if (bgBlocked.has(el)) unblockBackground(el);
+    const hits = [];
+    for (const el of els) {
+      const props = gifOverrides(el, getComputedStyle(el));
+      if (props) hits.push([el, props]);
+    }
+    for (const [el, props] of hits) { bgChecked.add(el); blockBackground(el, props); }
+    if (overflow) scheduleScan();
+  }
+
+  // A stylesheet that finishes loading can give any existing element a GIF
+  // background without a DOM mutation. ('load' doesn't bubble, but capture
+  // listeners on document see it.)
+  function watchStylesheetLoads() {
+    document.addEventListener('load', (e) => {
+      const t = e.target;
+      if (!enabled || siteAllowed || !t || t.tagName !== 'LINK') return;
+      bgChecked = new WeakSet();
+      scanBackgroundImages();
+    }, { capture: true, passive: true });
   }
 
   // --- SVG SMIL animation removal ---
@@ -2207,6 +2289,7 @@
   }
 
   function unpinAllStyles() {
+    releaseAllNumbers(); // before releaseAllMotion, which clears the shared hold rules
     releaseAllMotion();
     try {
       document.querySelectorAll('[data-still-style="pinned"]').forEach((el) => {
@@ -2243,6 +2326,7 @@
         let newV = '';
         try { newV = el.getAttribute('style') || ''; } catch (e) {}
         if (oldV === newV) continue;
+        if (GIF_URL_RE.test(newV) && !GIF_URL_RE.test(oldV)) checkBackgroundsNow([el]);
         const hasVar = oldV.indexOf('--') !== -1 || newV.indexOf('--') !== -1;
         if (!hasVar && !MOTION_PROP_RE.test(oldV) && !MOTION_PROP_RE.test(newV)) continue;
         handleStyleMutation(el, oldV);
@@ -2255,6 +2339,241 @@
       attributeOldValue: true,
       childList: true,        // churn stamps only (see isPlacementWrite)
       characterData: true,
+    });
+  }
+
+  // --- Counting numbers ---
+  // A stats block that counts up from 0 as it scrolls into view rewrites plain
+  // TEXT every frame: no style, animation or image for anything above to see
+  // (user report 2026-12-31: clickpay.com ran "$48B+" through 49 values in 2s).
+  //
+  // Same contract as the motion withholding above: a number that is being
+  // rewritten rapidly keeps showing what was last painted, and the newest
+  // value lands in one step when the writes stop. The observer runs before
+  // paint, so putting the old text back means the intermediate values never
+  // reach the screen. The first write is held too, because it is usually the
+  // most jarring one (the reset to 0); a lone change therefore just appears
+  // NUM_SETTLE_MS late, and a clock ticking once a second looks normal.
+  //
+  // Numbers that never stop (stopwatch, live price) carry information, so
+  // after NUM_LONG_MS they are refreshed once per NUM_REFRESH_MS.
+  const NUM_SETTLE_MS = 200;        // quiet period that ends a first/fast run
+  const NUM_SETTLE_MAX_MS = 1200;
+  const NUM_RESET_MS = 700;         // writes further apart than this are not a run
+  const NUM_RUN_CHANGES = 3;        // changes before the quiet period follows the cadence
+  const NUM_LONG_MS = 5000;
+  const NUM_REFRESH_MS = 1000;
+  const NUM_INPUT_MS = 200;         // text changing under the user's own typing/dragging
+  const NUM_STARVE_WRITES = 15;     // identical writes => the page reads our held text back
+  const NUM_MAX_LEN = 40;
+  const NUM_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'TITLE', 'TEXTAREA', 'OPTION', 'NOSCRIPT']);
+
+  const numGroups = new WeakMap();  // element -> element whose number it is a digit of
+  const numRuns = new Map();        // group element -> run; only ever holds live runs
+  const numExempt = new WeakSet();
+  let numHoldSeq = 0, numObserver = null, numInputAt = -Infinity;
+
+  const hasDigit = (s) => /\d/.test(s);
+  const numShape = (s) => s.replace(/[\d.,:\s]+/g, '');
+  // "$1,204" -> "$1,205": the same text around different digits.
+  function isNumberChange(a, b) {
+    return a !== b && a.length <= NUM_MAX_LEN && b.length <= NUM_MAX_LEN &&
+      hasDigit(a) && hasDigit(b) && numShape(a) === numShape(b);
+  }
+  // The one text node holding a number among `nodes`, or null when there is
+  // none or several. Looks a little way into small wrappers too, for pages
+  // that replace the whole element each step (`innerHTML = '<b>' + n + '</b>'`).
+  function numberTextIn(nodes, depth = 2) {
+    if (nodes.length > 20) return null;
+    let found = null;
+    for (const n of nodes) {
+      let hit = null;
+      if (n.nodeType === Node.TEXT_NODE) hit = hasDigit(n.data) ? n : null;
+      else if (depth && n.nodeType === Node.ELEMENT_NODE && !NUM_SKIP_TAGS.has(n.tagName) && n.childNodes.length) {
+        if (n.childNodes.length > 3) return null; // too much in here to be one number
+        hit = numberTextIn(n.childNodes, depth - 1);
+      }
+      if (!hit) continue;
+      if (found) return null;
+      found = hit;
+    }
+    return found;
+  }
+  // A number built from one element per digit must land as a whole: the digits
+  // stop at different times, so landing each on its own would still flicker.
+  function numGroupOf(el, text) {
+    let group = numGroups.get(el);
+    if (group) return group;
+    group = el;
+    if (text.trim().length === 1) {
+      for (let i = 0, p = el.parentElement; i < 3 && p; i++, p = p.parentElement) {
+        const t = p.textContent;
+        if (t.length > NUM_MAX_LEN || numShape(t).length > 3) break;
+        group = p;
+      }
+    }
+    numGroups.set(el, group);
+    return group;
+  }
+
+  // For a page that steps from the text it reads back (`el.textContent =
+  // +el.textContent + 1`), putting the old text back would stop it forever.
+  // Draw the held number with ::after instead and let the page keep its text.
+  function beginNumOverlay(el, m) {
+    try {
+      if (!(el instanceof HTMLElement) || el.childElementCount || el.getRootNode() !== document) return false;
+      if (!['none', 'normal'].includes(getComputedStyle(el, '::after').content)) return false;
+      const cs = getComputedStyle(el);
+      const id = 'num' + (++numHoldSeq);
+      const sel = '[data-still-num-id="' + id + '"]';
+      holdRules.set(id, sel + ' { font-size: 0 !important; } ' +
+        sel + '::after { content: attr(data-still-num) !important; font-size: ' + cs.fontSize +
+        ' !important; line-height: ' + cs.lineHeight + ' !important; letter-spacing: ' +
+        cs.letterSpacing + ' !important; }');
+      el.setAttribute('data-still-num', m.held);
+      el.setAttribute('data-still-num-id', id);
+      renderHoldRules();
+      m.overlay = id;
+      return true;
+    } catch (e) { return false; }
+  }
+  function endNumOverlay(el, m) {
+    if (!m.overlay) return;
+    holdRules.delete(m.overlay);
+    renderHoldRules();
+    el.removeAttribute('data-still-num');
+    el.removeAttribute('data-still-num-id');
+    m.overlay = null;
+  }
+  function setNumText(el, text) {
+    const node = numberTextIn(el.childNodes);
+    if (node && node.data !== text) node.data = text;
+  }
+  // Put the page's newest values on screen.
+  function showNumbers(run) {
+    for (const [el, m] of run.members) {
+      if (m.overlay) el.setAttribute('data-still-num', m.want);
+      else {
+        // Only replace text we put there. If the page has since drawn something
+        // else (cleared the element, then appended a new number), that is newer.
+        const node = numberTextIn(el.childNodes);
+        if (node && node.data === m.held) node.data = m.want;
+      }
+      m.held = m.want;
+    }
+    run.shownAt = performance.now();
+  }
+  function dropNumRun(group, run) {
+    clearTimeout(run.timer);
+    for (const [el, m] of run.members) endNumOverlay(el, m);
+    numRuns.delete(group);
+  }
+  function landNumRun(group, run) {
+    showNumbers(run);
+    for (const [el, m] of run.members) endNumOverlay(el, m);
+    if (numObserver) numObserver.takeRecords(); // our own writes only: records are delivered before timers run
+    run.holding = false;
+    // Keep counting for a while, so a slow ticker (every 250ms) adds up to a run.
+    run.timer = setTimeout(() => { dropNumRun(group, run); }, NUM_RESET_MS);
+  }
+
+  function handleNumberChange(el, old, cur, now) {
+    const group = numGroupOf(el, old);
+    let run = numRuns.get(group);
+    if (!run) {
+      if (!isNumberChange(old, cur)) return;
+      run = { members: new Map(), holding: false, startedAt: now, shownAt: 0, lastAt: -Infinity, gap: 0, changes: 0, timer: null };
+      numRuns.set(group, run);
+    }
+    if (!run.holding) {
+      run.holding = true;
+      run.startedAt = now;
+      run.shownAt = now + NUM_LONG_MS - NUM_REFRESH_MS;
+      run.members.clear();
+    }
+    let m = run.members.get(el);
+    if (!m) { m = { held: old, want: null, same: 0, values: 0, overlay: null }; run.members.set(el, m); }
+    if (cur === m.want) m.same++;
+    else {
+      m.same = 0; m.values++; m.want = cur;
+      if (now !== run.lastAt) {
+        run.changes++;
+        if (run.lastAt > -Infinity) run.gap = now - run.lastAt;
+        run.lastAt = now;
+      }
+    }
+
+    // One value, over and over, that is not what we show: see beginNumOverlay.
+    // Not when it is 0 — that is a count-up from 0 still rounding down.
+    if (!m.overlay && m.values === 1 && m.same >= NUM_STARVE_WRITES && cur !== m.held && /[1-9]/.test(cur)) {
+      if (!beginNumOverlay(el, m)) {
+        numExempt.add(el);
+        landNumRun(group, run);
+        return;
+      }
+    }
+
+    if (now - run.shownAt >= NUM_REFRESH_MS) showNumbers(run);
+    else if (!m.overlay) setNumText(el, m.held);
+
+    clearTimeout(run.timer);
+    const quiet = run.changes >= NUM_RUN_CHANGES
+      ? Math.min(NUM_SETTLE_MAX_MS, Math.max(NUM_SETTLE_MS, run.gap * 2.5)) : NUM_SETTLE_MS;
+    run.timer = setTimeout(() => { landNumRun(group, run); }, quiet);
+  }
+
+  function releaseAllNumbers() {
+    for (const [group, run] of numRuns) {
+      if (run.holding) showNumbers(run);
+      dropNumRun(group, run);
+    }
+    if (numObserver) numObserver.takeRecords();
+  }
+
+  function observeNumbers() {
+    const noteInput = (e) => {
+      if (e.type === 'input' || /^[\d.,]$|^(?:Backspace|Delete|ArrowUp|ArrowDown)$/.test(e.key)) numInputAt = performance.now();
+    };
+    ['input', 'keydown'].forEach((t) => {
+      document.addEventListener(t, noteInput, { capture: true, passive: true });
+    });
+    numObserver = new MutationObserver((mutations) => {
+      if (!enabled || siteAllowed) return;
+      const before = new Map(); // element -> its number text at the last paint
+      for (const m of mutations) {
+        let el, old;
+        if (m.type === 'characterData') {
+          el = m.target.parentElement;
+          old = m.oldValue;
+        } else {
+          if (!m.removedNodes.length) continue;
+          const node = numberTextIn(m.removedNodes);
+          if (!node) continue;
+          el = m.target;
+          old = node.data;
+        }
+        if (!el || before.has(el) || !hasDigit(old) || old.length > NUM_MAX_LEN) continue;
+        before.set(el, old);
+      }
+      if (!before.size) return;
+      const now = performance.now();
+      const users = now - numInputAt < NUM_INPUT_MS || isDragging(now);
+      for (const [el, old] of before) {
+        if (NUM_SKIP_TAGS.has(el.tagName) || el.isContentEditable || numExempt.has(el)) continue;
+        const node = numberTextIn(el.childNodes);
+        if (!node) continue;
+        if (users) {
+          const group = numGroupOf(el, old), run = numRuns.get(group), held = run && run.members.get(el);
+          if (held) held.want = node.data;
+          if (run && run.holding) landNumRun(group, run);
+          continue;
+        }
+        handleNumberChange(el, old, node.data, now);
+      }
+      numObserver.takeRecords(); // our own writes
+    });
+    numObserver.observe(document.documentElement, {
+      subtree: true, childList: true, characterData: true, characterDataOldValue: true,
     });
   }
 
@@ -2274,10 +2593,12 @@
   function observeMutations() {
     const observer = new MutationObserver((mutations) => {
       let needsScan = false;
+      const restyled = new Set(); // added or re-classed: check for GIF backgrounds
       for (const mutation of mutations) {
         if (mutation.type === 'childList') {
           for (const node of mutation.addedNodes) {
             if (node.nodeType === Node.ELEMENT_NODE) {
+              restyled.add(node);
               if (node.tagName === 'IMG') {
                 processImage(node);
               } else if (node.tagName === 'VIDEO') {
@@ -2295,6 +2616,10 @@
           }
         } else if (mutation.type === 'attributes') {
           const target = mutation.target;
+          if (mutation.attributeName === 'class') {
+            if (target.getAttribute('class') !== mutation.oldValue) restyled.add(target);
+            continue;
+          }
           // data-still-off (on <html>) is our disable/allowlist signal to the
           // main-world canvas patch — but it lives in the page-visible DOM, so
           // a page script could set it to switch canvas freezing off (or clear
@@ -2375,6 +2700,7 @@
           }
         }
       }
+      if (restyled.size) checkBackgroundsNow(restyled);
       if (needsScan) scheduleScan();
     });
 
@@ -2386,7 +2712,8 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['src', 'srcset', 'poster', 'data-still-canvas', 'data-still-off', 'data-still-on']
+      attributeOldValue: true,
+      attributeFilter: ['class', 'src', 'srcset', 'poster', 'data-still-canvas', 'data-still-off', 'data-still-on']
     });
 
   }
@@ -2502,6 +2829,14 @@
   // next paint — at most one frame of the animation is ever visible.
   // (WAAPI element.animate() calls fire no such event; those remain covered
   // only by the timed passes — no reported site needs more yet.)
+  // For an animation on ::before/::after the event's target is the element
+  // that owns the pseudo-element, and plain getAnimations() leaves the
+  // pseudo-element's animations out. That let every spinner drawn with ::after
+  // and switched on by a class change spin untouched. { subtree: true }
+  // includes them; asked for only then, because it walks the descendants too.
+  function startedAnimations(e) {
+    return e.target.getAnimations(e.pseudoElement ? { subtree: true } : undefined);
+  }
   function installAnimationStartCanceller() {
     try {
       document.addEventListener('animationstart', (e) => {
@@ -2509,7 +2844,7 @@
         const t = e.target;
         if (!t || typeof t.getAnimations !== 'function') return;
         try {
-          for (const a of t.getAnimations()) neutralizeAnimation(a);
+          for (const a of startedAnimations(e)) neutralizeAnimation(a);
         } catch (err) {}
       }, { capture: true, passive: true });
     } catch (e) {}
@@ -2526,6 +2861,8 @@
     scanAll();
     observeMutations();
     observeStyleMutations();
+    watchStylesheetLoads();
+    observeNumbers();
     installAnimationStartCanceller();
 
     if (document.readyState === 'loading') {
@@ -2560,7 +2897,7 @@
       isSelfAnimator: (el) => selfAnimators.has(el),
       isMotionExempt: (el) => motionExempt.has(el),
       isReadBackStepper: (el) => readBackSteppers.has(el),
-      releaseAllMotion,
+      releaseAllMotion, releaseAllNumbers,
       isVideoPreviewToBlock, blockVideoPreview, pauseVideos, handleVideo,
       coverShadowRoot, shadowRootCovered, liveCoveredRoots,
       isAnimatedAVIFBuffer, isAnimatedWebPBuffer, isAnimatedPNGBuffer,

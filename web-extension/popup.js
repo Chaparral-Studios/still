@@ -8,6 +8,9 @@ const siteLabel = document.getElementById('siteLabel');
 const statusEl = document.getElementById('status');
 const countEl = document.getElementById('count');
 
+// Only Chrome syncs these settings; Safari keeps storage.sync on the device.
+document.getElementById('syncNote').hidden = !/Chrome\//.test(navigator.userAgent);
+
 let currentTab = null;
 let currentHost = '';
 
