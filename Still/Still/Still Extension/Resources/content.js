@@ -607,9 +607,84 @@
       // picture that is fine, because a GIF would be swapped out again.
       img.src = r.src;
       img.dataset.still = 'still';
+      // The page observer can't see into shadow roots.
+      if (img.getRootNode() !== document) {
+        stillImgObserver.observe(img, { attributes: true, attributeFilter: ['src', 'srcset'] });
+      }
       if (r.animated) sendMsg({ type: 'imageFrozen' });
     });
   }
+
+  // --- Pages that switch between GIFs ---
+  // Stills are only still if they stay put: a page that swaps one GIF for the
+  // next on a timer (radar loops, slideshows) would animate through their
+  // first frames. Same contract as the number and SVG holds: the picture on
+  // screen stays while changes keep coming, and the newest one lands when they
+  // stop. One or two changes land shortly after they are made.
+  const GIF_HOLD_MS = 350;
+  const GIF_HOLD_MAX_MS = 3000;
+  const GIF_RUN_CHANGES = 3;   // changes before the wait follows the page's pace
+  function gifHoldDelay(run) {
+    const now = performance.now();
+    const gap = now - run.at;
+    if (gap > GIF_HOLD_MAX_MS) run.n = 0;
+    run.n++;
+    run.at = now;
+    return run.n >= GIF_RUN_CHANGES ? Math.min(GIF_HOLD_MAX_MS, Math.max(GIF_HOLD_MS, gap * 2.5)) : GIF_HOLD_MS;
+  }
+
+  // The page changed `attr` on `el` (the <img> showing a still, or a <source>
+  // beside it). Returns true when the change is being held.
+  function holdGifChange(img, el, attr) {
+    const run = img.__gifRun || (img.__gifRun = { n: 0, at: -Infinity, timer: null, want: null });
+    const value = el.getAttribute(attr);
+    let url = '';
+    try { url = new URL(attr === 'src' ? value : value.trim().split(/[\s,]+/)[0], document.baseURI).href; } catch (e) {}
+    clearTimeout(run.timer);
+    if (!/^https?:/i.test(url) || hasStaticExtension(url) || isMaybeAnimated(url) || OPEN_PROBE_EXT_RE.test(url)) {
+      run.want = null;
+      img.__stillFrame = null;
+      return false; // not a GIF by its address: the usual checks apply
+    }
+    const want = run.want = { el, attr, value };
+    if (el !== img || attr !== 'src') el.removeAttribute(attr);
+    img.src = img.__stillFrame; // before anything paints
+    const release = () => {
+      clearTimeout(run.timer);
+      run.want = null;
+      img.__stillFrame = null;
+      el.setAttribute(attr, value);
+    };
+    const answer = gifStill(url);
+    run.timer = setTimeout(() => {
+      answer.then((r) => {
+        if (run.want !== want) return;
+        if (!r.src || !enabled || siteAllowed) { release(); return; }
+        run.want = null;
+        img.__stillFrame = r.src;
+        img.src = r.src;
+      });
+    }, gifHoldDelay(run));
+    // Not a GIF after all (a lazy-loaded photo): no reason to wait.
+    answer.then((r) => { if (run.want === want && r.ok && !r.gif) release(); });
+    return true;
+  }
+
+  // An attribute of an <img> that shows a still has changed. Returns true when
+  // there is nothing more to do about it.
+  function onStillImgChange(img, el, attr) {
+    if (!img.__stillFrame) return false;
+    if (el.getAttribute(attr) === (el === img && attr === 'src' ? img.__stillFrame : null)) return true; // our own write
+    if (el === img && attr === 'srcset' && !img.srcset) return true;
+    if (el.getAttribute(attr) === null) { img.__stillFrame = null; return false; } // the page removed it
+    if (holdGifChange(img, el, attr)) return true;
+    img.dataset.still = '';
+    return false;
+  }
+  const stillImgObserver = new MutationObserver((mutations) => {
+    if (!enabled || siteAllowed) return;
+    for (const m of mutations) onStillImgChange(m.target, m.target, m.attributeName);
+  });
 
   // For verdicts that can arrive before the image itself: with the network
   // rule on, wait for the load so the first frame can be shown, not the icon.
@@ -634,7 +709,7 @@
   function onImageLoad(e) {
     const img = e.target;
     if (!enabled || siteAllowed || !img || img.tagName !== 'IMG') return;
-    if (img.dataset.still === 'replaced' || img.dataset.still === 'still') return;
+    if (img.dataset.still === 'replaced') return;
     if (isBlockedGif(img)) showGifStill(img);
   }
   const stillImagesIn = (root) => {
@@ -720,7 +795,10 @@
         for (const prop of ['background-image', 'list-style-image']) {
           const read = () => getComputedStyle(el).getPropertyValue(prop);
           const value = cs.getPropertyValue(prop);
-          if (uses(value)) hits.push([value, read, (v) => blockBackground(el, [[prop, v]]), value]);
+          if (uses(value)) hits.push([value, read, (v) => {
+            blockBackground(el, [[prop, prop === 'background-image' ? 'none' : v]]);
+            if (prop === 'background-image') showBackgroundStill(el, value);
+          }, value]);
         }
         if (!pseudos) continue;
         for (const pseudo of ['::before', '::after']) {
@@ -1364,18 +1442,53 @@
     el.dataset.stillBg = 'blocked';
   }
 
-  // Put a GIF background's first frame where blockBackground() just put 'none'.
+  // Show a GIF background's first frame. The caller has just overridden the
+  // background, or is about to leave that to us. Changes that come in quick
+  // succession are held, as for images (see gifHoldDelay).
+  const bgStills = new WeakMap(); // el -> { n, at, timer, value, still, want }
+  const notGifs = new Set();      // background addresses that turned out not to be GIFs
+
+  const maybeGifUrl = (u) => /^https?:/i.test(u) && !notGifs.has(u) && (blockedGifs.has(u) || GIF_EXT_RE.test(u) ||
+    !(hasStaticExtension(u) || isMaybeAnimated(u) || OPEN_PROBE_EXT_RE.test(u)));
+  // Known to be a blocked GIF, or a new address without a telling extension on
+  // an element whose last background was a GIF.
+  function mayBeGifBackground(el, value) {
+    if (!NETWORK_GIF_RULE || !value || !value.includes('url(')) return false;
+    const urls = cssUrls(value);
+    return urls.some((u) => blockedGifs.has(u)) || (bgStills.has(el) && urls.some(maybeGifUrl));
+  }
+
   function showBackgroundStill(el, value) {
-    const swap = () => {
-      const still = withStills(value);
+    let st = bgStills.get(el);
+    if (!st) { st = { n: 0, at: -Infinity, timer: null, value: null, still: null, want: null }; bgStills.set(el, st); }
+    if (st.still) blockBackground(el, [['background-image', st.still]]); // keep what is on screen
+    if (value === st.want || (st.still && value === st.value && !st.want)) return;
+    clearTimeout(st.timer);
+    const delay = gifHoldDelay(st);
+    st.want = value;
+    const land = () => {
+      if (st.want !== value) return;
+      st.want = null;
       const ours = (bgBlocked.get(el) || []).find((s) => s[0] === 'background-image');
-      if (still && ours && ours[3] === 'none' && el.style.getPropertyValue('background-image') === 'none') {
-        blockBackground(el, [['background-image', still]]);
+      if (!ours || el.style.getPropertyValue('background-image') !== ours[3]) return; // the page moved on
+      const urls = cssUrls(value);
+      if (!urls.some((u) => gifStillSrc.has(u)) && urls.every((u) => notGifs.has(u) || !maybeGifUrl(u))) {
+        st.still = st.value = null;
+        unblockBackground(el);
+        return;
       }
-      return !!still;
+      const still = withStills(value);
+      if (!still) { st.still = st.value = null; blockBackground(el, [['background-image', 'none']]); return; }
+      blockBackground(el, [['background-image', still]]);
+      st.value = value;
+      st.still = el.style.getPropertyValue('background-image');
     };
-    if (swap()) return;
-    Promise.all(cssUrls(value).filter((u) => /\.gif(\?|$)/i.test(u)).map(gifStill)).then(swap);
+    const known = Promise.all(cssUrls(value).filter(maybeGifUrl).map((u) => gifStill(u).then((r) => {
+      if (r.ok && !r.gif) notGifs.add(u);
+    })));
+    // The first GIF on an element has nothing to hold: show it right away.
+    if (st.n === 1 && !st.still) known.then(land);
+    else st.timer = setTimeout(() => { known.then(land); }, delay);
   }
 
   function unblockBackground(el) {
@@ -1394,7 +1507,7 @@
   function gifOverrides(el, cs) {
     const isGif = (v) => !!v && v !== 'none' && GIF_URL_RE.test(v);
     const props = [];
-    if (isGif(cs.backgroundImage)) props.push(['background-image', 'none']);
+    if (isGif(cs.backgroundImage) || mayBeGifBackground(el, cs.backgroundImage)) props.push(['background-image', 'none']);
     if (isGif(cs.borderImageSource)) props.push(['border-image-source', 'none']);
     if (isGif(cs.maskImage || cs.webkitMaskImage)) {
       // Without its mask the element would paint as a solid block of its
@@ -1428,7 +1541,7 @@
       const bg = cs.backgroundImage;
       const props = gifOverrides(el, cs);
       if (props) blockBackground(el, props);
-      if (props && NETWORK_GIF_RULE && GIF_URL_RE.test(bg)) showBackgroundStill(el, bg);
+      if (props && NETWORK_GIF_RULE && props[0][0] === 'background-image') showBackgroundStill(el, bg);
     }
   }
 
@@ -1465,11 +1578,16 @@
       const cs = getComputedStyle(el);
       const props = gifOverrides(el, cs);
       if (props) hits.push([el, props, cs.backgroundImage]);
+      else if (bgStills.has(el)) { // no GIF now: nothing on screen to keep, but the pace still counts
+        const st = bgStills.get(el);
+        clearTimeout(st.timer);
+        st.still = st.value = st.want = null;
+      }
     }
     for (const [el, props, bg] of hits) {
       bgChecked.add(el);
       blockBackground(el, props);
-      if (NETWORK_GIF_RULE && GIF_URL_RE.test(bg)) showBackgroundStill(el, bg);
+      if (NETWORK_GIF_RULE && props[0][0] === 'background-image') showBackgroundStill(el, bg);
     }
     if (overflow) scheduleScan();
   }
@@ -2580,6 +2698,11 @@
         try { newV = el.getAttribute('style') || ''; } catch (e) {}
         if (oldV === newV) continue;
         if (GIF_URL_RE.test(newV) && !GIF_URL_RE.test(oldV)) checkBackgroundsNow([el]);
+        else if (bgStills.has(el)) {
+          // The page wrote over the still we show, perhaps with another GIF.
+          const ours = (bgBlocked.get(el) || []).find((s) => s[0] === 'background-image');
+          if (!ours || el.style.getPropertyValue('background-image') !== ours[3]) checkBackgroundsNow([el]);
+        }
         const hasVar = oldV.indexOf('--') !== -1 || newV.indexOf('--') !== -1;
         if (!hasVar && !MOTION_PROP_RE.test(oldV) && !MOTION_PROP_RE.test(newV)) continue;
         handleStyleMutation(el, oldV);
@@ -2915,8 +3038,7 @@
             }
             continue;
           }
-          // Our own write of a GIF's first frame.
-          if (target.tagName === 'IMG' && target.__stillFrame && target.src === target.__stillFrame) continue;
+          if (target.tagName === 'IMG' && onStillImgChange(target, target, mutation.attributeName)) continue;
           // Re-process on src change unless the image is mid-probe (await'ing
           // load event). In particular, `static` images MUST be re-processed:
           // a lazy-load swap from a 1×1 spacer (marked static) to a real
@@ -2927,6 +3049,8 @@
           }
           // Re-clear <source> if page JS restores it on a replaced <picture>
           if (target.tagName === 'SOURCE' && target.parentElement?.tagName === 'PICTURE') {
+            const img = target.parentElement.querySelector('img');
+            if (img && onStillImgChange(img, target, mutation.attributeName)) continue;
             const replacedImg = target.parentElement.querySelector('img[data-still="replaced"]');
             if (replacedImg) {
               target.removeAttribute('srcset');

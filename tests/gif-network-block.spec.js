@@ -46,7 +46,11 @@ test.beforeAll(async () => {
   files = {
     '/anim.gif': anim, '/anim': anim, '/really-a-gif.jpg': anim, '/once.gif': anim,
     '/static.gif': await gif(40, 40, GREEN),
+    // Frames of a loop, with and without a telling address.
+    '/f0.gif': anim, '/f1.gif': await gif(40, 40, GREEN, BLUE), '/f0': anim, '/f1': await gif(40, 40, GREEN, BLUE),
     '/spacer.gif': Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'),
+    '/photo': await sharp(solid(40, 40, GREEN), { raw: { width: 40, height: 40, channels: 3 } }).png().toBuffer(),
+    '/photo.png': await sharp(solid(40, 40, GREEN), { raw: { width: 40, height: 40, channels: 3 } }).png().toBuffer(),
     '/static.png': fs.readFileSync(path.join(__dirname, 'fixtures', 'static.png')),
   };
   hits = {};
@@ -59,7 +63,7 @@ test.beforeAll(async () => {
     }
     if (!files[url] || (url === '/once.gif' && hits[url] > 1)) { res.writeHead(404); return res.end(); }
     res.writeHead(200, {
-      'Content-Type': url.endsWith('.png') ? 'image/png' : 'image/gif',
+      'Content-Type': url.endsWith('.png') || url === '/photo' ? 'image/png' : 'image/gif',
       'Content-Length': files[url].length, 'Cache-Control': 'no-store',
     });
     res.end(files[url]);
@@ -162,6 +166,55 @@ test('the page can move on to another picture, and back to a GIF', async () => {
   expect(await coloursOverTime(page)).toEqual(['red']);
   await page.close();
 });
+
+test('one change in a shadow root shows the new first frame', async () => {
+  const page = await open('/shadow');
+  await expect.poll(() => colour(page)).toBe('red');
+  await page.evaluate(() => { document.querySelector('#t').shadowRoot.querySelector('img').src = '/f1.gif'; });
+  await expect.poll(() => colour(page)).toBe('green');
+  await page.close();
+});
+
+test('a GIF replaced by a photo shows the photo', async () => {
+  const page = await open('/img');
+  await expect.poll(() => colour(page)).toBe('red');
+  for (const url of ['/photo.png', '/photo']) {
+    await page.evaluate((u) => { document.querySelector('img').src = u; }, url);
+    await expect.poll(() => colour(page)).toBe('green');
+    expect(await page.$eval('#t', (el) => new URL(el.src).pathname)).toBe(url);
+    await page.evaluate(() => { document.querySelector('img').src = '/anim.gif'; });
+    await expect.poll(() => colour(page)).toBe('red');
+  }
+  await page.close();
+});
+
+// Radar loops and slideshows: the first frames must not become an animation.
+const SWITCHERS = {
+  'img src': ['/img', (u) => { document.querySelector('img').src = u; }],
+  'img srcset': ['/img', (u) => { document.querySelector('img').srcset = u; }],
+  'source srcset': ['/srcset', (u) => { document.querySelector('source').srcset = u; }],
+  'img src in a shadow root': ['/shadow', (u) => { document.querySelector('#t').shadowRoot.querySelector('img').src = u; }],
+  'inline background': ['/div', (u) => { document.querySelector('#t').style.backgroundImage = `url(${u})`; }],
+  'inline background on <main>': ['/main', (u) => { document.querySelector('#t').style.backgroundImage = `url(${u})`; }],
+};
+for (const [name, [url, change]] of Object.entries(SWITCHERS)) {
+  for (const ext of ['.gif', '']) {
+    test(`${name}, switching between GIFs (${ext || 'no extension'}): stays on one picture, then lands on the last`, async () => {
+      const page = await open(url);
+      await expect.poll(() => colour(page)).toBe('red');
+      await page.evaluate(([src, ext]) => {
+        const step = new Function('u', `(${src})(u)`);
+        let n = 0;
+        window.__loop = setInterval(() => step(`/f${++n % 2}${ext}`), 250);
+        window.__finish = () => { clearInterval(window.__loop); step('/f1' + ext); };
+      }, [change.toString(), ext]);
+      expect(await coloursOverTime(page, 24)).toEqual(['red']);
+      await page.evaluate(() => window.__finish());
+      await expect.poll(() => colour(page)).toBe('green');
+      await page.close();
+    });
+  }
+}
 
 test('a GIF that cannot be fetched again falls back to the pause picture', async () => {
   const page = await open('/gone');

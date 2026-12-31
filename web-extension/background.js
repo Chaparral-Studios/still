@@ -285,6 +285,12 @@ function gifFrameCount(bytes) {
 async function makeStill(url, sender) {
   const res = await fetch(url, { credentials: 'omit' });
   if (!res.ok || !mayFetchFor(res.url || url, sender)) return { ok: false };
+  // The network rule goes by content type, so this does too. Checked before
+  // reading: content.js also asks about pictures that turn out to be photos.
+  if (!/^\s*image\/gif/i.test(res.headers.get('content-type') || '')) {
+    if (res.body) res.body.cancel().catch(() => {});
+    return { ok: true, gif: false };
+  }
   const bytes = await readUpTo(res, STILL_MAX_BYTES);
   if (String.fromCharCode(...bytes.subarray(0, 3)) !== 'GIF') return { ok: true, gif: false };
   const frame = await createImageBitmap(new Blob([bytes], { type: 'image/gif' }));
