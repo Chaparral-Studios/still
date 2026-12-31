@@ -17,7 +17,7 @@
 // Exit code: 0 finished (with or without findings), 1 self-test failed or
 // no page could be checked.
 
-import { chromium } from '@playwright/test';
+import { chromium, type ElementHandle, type Frame } from '@playwright/test';
 import sharp from 'sharp';
 import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -96,9 +96,13 @@ const PAGE_JS = `(() => {
   const area = (el) => { const b = el.getBoundingClientRect(); return b.width * b.height; };
   window.__missed = {
     reset() { writes.clear(); },
-    explain(r) {
+    at(r) {
       let el = document.elementFromPoint(r.x + r.w / 2, r.y + r.h / 2);
       while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(r.x + r.w / 2, r.y + r.h / 2); if (!inner || inner === el) break; el = inner; }
+      return el;
+    },
+    explain(r) {
+      const el = this.at(r);
       const causes = [];
       const animated = new Set();
       for (let n = el; n; n = up(n)) animated.add(n);
@@ -106,14 +110,14 @@ const PAGE_JS = `(() => {
       for (const n of animated) for (const a of n.getAnimations()) if (!all.some((x) => x.a === a)) all.push({ a, t: n });
       for (const { a, t } of all) {
         if (a.playState !== 'running' || !t || !hits(t, r)) continue;
-        causes.push('running ' + a.constructor.name + ' ' + (a.animationName || a.transitionProperty || '') + (a.effect.pseudoElement || '') + ' on ' + name(t));
+        causes.push('running ' + (a.effect.getComputedTiming().iterations === Infinity ? 'endless ' : '') + a.constructor.name + ' ' + (a.animationName || a.transitionProperty || '') + (a.effect.pseudoElement || '') + ' on ' + name(t));
       }
       const visual = new Set(document.elementsFromPoint(r.x + r.w / 2, r.y + r.h / 2));
       if (el) visual.add(el);
       for (const v of visual) {
         const tag = v.tagName.toLowerCase();
         if (tag === 'video' && !v.paused) causes.push('playing video ' + short(v.currentSrc));
-        if (tag === 'canvas') causes.push('canvas, Still state: ' + (v.getAttribute('data-still-canvas') || 'none'));
+        if (tag === 'canvas') causes.push('canvas ' + v.clientWidth + 'x' + v.clientHeight + ', Still state: ' + (v.getAttribute('data-still-canvas') || 'none'));
         if (tag === 'iframe') causes.push('iframe ' + short(v.src));
         if (tag === 'img') causes.push('image ' + short(v.currentSrc));
         const bg = getComputedStyle(v).backgroundImage;
@@ -126,6 +130,24 @@ const PAGE_JS = `(() => {
     },
   };
 })()`;
+
+// Follows a moving area into iframes, where most ads live: seen from outside,
+// all of them are just "an iframe".
+async function explainIn(frame: Frame, r: { x: number; y: number; w: number; h: number }, depth = 0): Promise<{ element: string; causes: string[] }> {
+  const why = await frame.evaluate(`window.__missed.explain(${JSON.stringify(r)})`) as { element: string; causes: string[] };
+  if (depth >= 4) return why;
+  const handle = (await frame.evaluateHandle(`window.__missed.at(${JSON.stringify(r)})`)).asElement() as ElementHandle<Element> | null;
+  const child = await handle?.contentFrame();
+  if (!handle || !child) return why;
+  const box = await handle.evaluate((el) => { const b = el.getBoundingClientRect(); return { x: b.left + (el as HTMLElement).clientLeft, y: b.top + (el as HTMLElement).clientTop }; });
+  try {
+    const on = await child.evaluate(`document.documentElement.hasAttribute('data-still-on')`);
+    const inner = await explainIn(child, { ...r, x: r.x - box.x, y: r.y - box.y }, depth + 1);
+    return { element: `${why.element} > ${inner.element}`, causes: [`inside a frame where Still is ${on ? 'on' : 'NOT on'}: ${child.url().slice(0, 100) || '(no address)'}`, ...inner.causes] };
+  } catch (e) {
+    return { ...why, causes: [...why.causes, `could not look inside the frame: ${String((e as Error).message).split('\n')[0].slice(0, 100)}`] };
+  }
+}
 
 type Shot = { t: number; data: string };
 
@@ -220,7 +242,7 @@ async function visit(url: string, withStill: boolean, topOnly: boolean): Promise
     };
     const record = async (when: string, taken: Shot[], minChanges: number, minSeconds: number) => {
       for (const r of (await movingRegions(taken, minChanges, minSeconds)).slice(0, 8)) {
-        const why: any = await page.evaluate(`window.__missed.explain(${JSON.stringify(r)})`);
+        const why = await explainIn(page.mainFrame(), r);
         res.findings.push({ ...r, when, ...why });
       }
     };
@@ -288,6 +310,7 @@ async function runSelfTest(): Promise<boolean> {
     '/gif': page('<img id="m" src="/animated.gif" width="60" height="60">'),
     // Over Still's 96px minimum: it deliberately leaves smaller canvases alone.
     '/canvas': page('<canvas id="m" width="160" height="160"></canvas><script>const c=m.getContext("2d");let a=0;(function f(){c.clearRect(0,0,160,160);c.fillRect((a+=2)%150,20,10,10);requestAnimationFrame(f)})()</script>'),
+    '/frame': page('<iframe src="/script-spinner" width="300" height="200"></iframe>'),
   };
   // Made here because the repo's animated.gif plays once and stops.
   const frames = Buffer.concat([0, 255].map((v) => Buffer.alloc(20 * 20 * 3, v)));
