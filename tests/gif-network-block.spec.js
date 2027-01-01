@@ -291,6 +291,27 @@ for (const [name, [url, step]] of Object.entries(LOOPS)) {
   }
 }
 
+// Something else near the pile that never stops must not keep the old picture up.
+const BUSY = {
+  'an attribute on the wrapper': () => { const p = document.querySelector('#p'); p.dataset.tick = String(Date.now()); },
+  'the wrapper\'s colour': () => { const p = document.querySelector('#p'); p.style.color = `rgb(${Date.now() % 255},0,0)`; },
+  'the picture\'s own colour': () => { const p = document.querySelector('#p'); p.lastElementChild.style.color = `rgb(${Date.now() % 255},0,0)`; },
+  'the picture pulsing': () => { const p = document.querySelector('#p'); p.lastElementChild.style.opacity = String(0.9 + (Date.now() % 10) / 100); },
+  'the picture moving': () => { const p = document.querySelector('#p'); p.lastElementChild.style.transform = `translateX(${Date.now() % 7}px)`; },
+};
+for (const [name, tick] of Object.entries(BUSY)) {
+  test(`one change in a pile lands while the page keeps changing ${name}`, async () => {
+    const page = await open('/stack');
+    await page.evaluate(TOGGLES.class, 0);
+    await expect.poll(() => colour(page)).toBe('red');
+    await page.evaluate((src) => { const tick = new Function('return ' + src)(); setInterval(() => tick(), 100); }, tick.toString());
+    await page.waitForTimeout(500);
+    await page.evaluate(TOGGLES.class, 1);
+    await expect.poll(() => colour(page), { timeout: name.endsWith('pulsing') ? 6000 : 1500 }).toBe('green');
+    await page.close();
+  });
+}
+
 test('a GIF element replaced by a photo element shows the photo', async () => {
   for (const url of ['/photo.png', '/photo']) {
     const page = await open('/wrap');

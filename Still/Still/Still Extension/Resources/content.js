@@ -918,19 +918,24 @@
     for (const front of fronts) {
       const slot = stack.slots.find((s) => samePlace(s.at, front));
       if (!slot) {
-        stack.slots.push({ at: front, el: front.el, still: shownStill(front.el), run: newGifRun(), timer: null, delay: 0, lent: new Set() });
+        stack.slots.push({ at: front, el: front.el, still: shownStill(front.el), run: newGifRun(), timer: null, delay: 0, changedAt: 0, lent: new Set() });
         continue;
       }
       slot.at = front;
       if (slot.el === front.el) {
         slot.still = shownStill(front.el);
-        // The page may still be switching while the motion hold keeps this one
-        // in front, so its writes count even when nothing came of them.
-        if (slot.lent.size && by.some((m) => [...slot.lent].some((el) => m.target.contains(el)))) wait(slot, slot.delay);
+        // A page that switches by opacity may still be at it while the motion
+        // hold keeps this one in front, so writes it withheld count too. Only
+        // those, and only for so long: anything else near a pile can tick
+        // forever, and the new picture has to land.
+        const left = slot.changedAt + GIF_HOLD_MAX_MS - performance.now();
+        if (slot.lent.size && left > 0 && by.some((m) => m.target !== box && m.target.style?.opacity && m.target.hasAttribute('data-still-motion') &&
+            [...slot.lent].some((el) => m.target.contains(el)))) wait(slot, Math.min(slot.delay, left));
         continue;
       }
       const still = shownStill(slot.el) || slot.still;
       slot.el = front.el;
+      slot.changedAt = performance.now();
       slot.still = still;
       if (shownStill(front.el) !== still) { lendStill(front.el, still); slot.lent.add(front.el); }
       wait(slot, gifHoldDelay(slot.run));
