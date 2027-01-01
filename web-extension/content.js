@@ -598,20 +598,23 @@
       clearPictureSources(img);
       if (img.srcset) img.srcset = '';
       img.__stillFrame = r.src;
-      // A page whose CSP forbids data: images can't show it; blank beats a
-      // broken-image icon.
-      img.addEventListener('error', () => {
-        if (img.src === r.src) img.style.visibility = 'hidden';
-      }, { once: true });
+      guardStill(img);
       // Not locked, unlike the placeholder: if the page moves on to another
       // picture that is fine, because a GIF would be swapped out again.
       img.src = r.src;
       img.dataset.still = 'still';
-      // The page observer can't see into shadow roots.
-      if (img.getRootNode() !== document) {
-        stillImgObserver.observe(img, { attributes: true, attributeFilter: ['src', 'srcset'] });
-      }
+      watchStill(img);
       if (r.animated) sendMsg({ type: 'imageFrozen' });
+    });
+  }
+
+  // A page whose CSP forbids data: images can't show a still; blank beats a
+  // broken-image icon.
+  function guardStill(img) {
+    if (img.__stillGuarded) return;
+    img.__stillGuarded = true;
+    img.addEventListener('error', () => {
+      if (img.__stillFrame && img.src === img.__stillFrame) img.style.visibility = 'hidden';
     });
   }
 
@@ -635,9 +638,10 @@
 
   // The page changed `attr` on `el` (the <img> showing a still, or a <source>
   // beside it). Returns true when the change is being held.
-  function holdGifChange(img, el, attr) {
-    const run = img.__gifRun || (img.__gifRun = { n: 0, at: -Infinity, timer: null, want: null });
-    const value = el.getAttribute(attr);
+  const newGifRun = () => ({ n: 0, at: -Infinity, timer: null, want: null });
+  function holdGifChange(img, el, attr, value = el.getAttribute(attr)) {
+    const run = img.__gifRun || (img.__gifRun = newGifRun());
+    img.__stillOwn = img.__stillWant = null;
     let url = '';
     try { url = new URL(attr === 'src' ? value : value.trim().split(/[\s,]+/)[0], document.baseURI).href; } catch (e) {}
     clearTimeout(run.timer);
@@ -646,13 +650,14 @@
       img.__stillFrame = null;
       return false; // not a GIF by its address: the usual checks apply
     }
-    const want = run.want = { el, attr, value };
+    const want = run.want = img.__stillWant = { el, attr, value };
     if (el !== img || attr !== 'src') el.removeAttribute(attr);
     img.src = img.__stillFrame; // before anything paints
     const release = () => {
       clearTimeout(run.timer);
       run.want = null;
-      img.__stillFrame = null;
+      img.__stillFrame = img.__stillWant = null;
+      img.dataset.still = '';
       el.setAttribute(attr, value);
     };
     const answer = gifStill(url);
@@ -661,6 +666,7 @@
         if (run.want !== want) return;
         if (!r.src || !enabled || siteAllowed) { release(); return; }
         run.want = null;
+        img.__stillWant = null;
         img.__stillFrame = r.src;
         img.src = r.src;
       });
@@ -676,7 +682,7 @@
     if (!img.__stillFrame) return false;
     if (el.getAttribute(attr) === (el === img && attr === 'src' ? img.__stillFrame : null)) return true; // our own write
     if (el === img && attr === 'srcset' && !img.srcset) return true;
-    if (el.getAttribute(attr) === null) { img.__stillFrame = null; return false; } // the page removed it
+    if (el.getAttribute(attr) === null) { img.__stillFrame = img.__stillOwn = img.__stillWant = null; return false; } // the page removed it
     if (holdGifChange(img, el, attr)) return true;
     img.dataset.still = '';
     return false;
@@ -685,6 +691,252 @@
     if (!enabled || siteAllowed) return;
     for (const m of mutations) onStillImgChange(m.target, m.target, m.attributeName);
   });
+
+  // The same loops can be built from several elements instead of one: each
+  // tick puts in a new <img>, or shows the next of a pile of them. Every one
+  // has its own first frame, so the hold has to pass between elements. These
+  // work on both kinds of still: an <img>, and an element's background.
+  const shownStill = (el) => (el.tagName === 'IMG' ? el.__stillFrame : bgStills.get(el)?.still) || null;
+  function lendStill(el, still) { // show another element's still for now
+    if (shownStill(el) === still) return;
+    if (el.tagName === 'IMG') {
+      el.__stillOwn = el.__stillOwn || el.__stillFrame;
+      el.src = el.__stillFrame = still;
+    } else {
+      const st = bgStills.get(el);
+      st.own = st.own || st.still;
+      st.still = still;
+      blockBackground(el, [['background-image', still]]);
+    }
+  }
+  function returnStill(el) {
+    if (!shownStill(el)) return; // the page has moved on
+    if (el.tagName === 'IMG') {
+      if (el.__stillOwn) el.src = el.__stillFrame = el.__stillOwn;
+      el.__stillOwn = null;
+    } else {
+      const st = bgStills.get(el);
+      if (st.own) { st.still = st.own; blockBackground(el, [['background-image', st.own]]); }
+      st.own = null;
+    }
+  }
+
+  // 1. Replaced elements. A new one takes over the picture of the one it
+  // replaced, and its own lands once the replacing stops. "Replaced" means put
+  // in the same place among its siblings, so a list that drops an item at one
+  // end and gains one at the other doesn't count.
+  const lastRemoval = new WeakMap(); // parent -> { prev, next, nodes, imgs, bgs, at }
+  const bgHeirs = new WeakMap();     // added node -> stills its backgrounds take over
+  const within = (nodes, sel) => nodes.flatMap((n) => n.nodeType !== Node.ELEMENT_NODE ? []
+    : [...(n.matches(sel) ? [n] : []), ...n.querySelectorAll(sel)]);
+  const stillsOf = (nodes) => ({ // what removed nodes were showing
+    imgs: within(nodes, 'img').filter((i) => i.__stillFrame && !i.isConnected)
+      .map((i) => ({ still: i.__stillFrame, run: i.__gifRun || newGifRun() })),
+    bgs: within(nodes, '[data-still-bg]').filter((e) => !e.isConnected && bgStills.get(e)?.still)
+      .map((e) => ({ ...bgStills.get(e) })),
+  });
+  function passOnStills(mutations) {
+    // Indexed first: a page being parsed arrives as thousands of additions.
+    const removals = new Map(); // record -> what it took away, if that was showing stills
+    const byParent = new Map();
+    for (const m of mutations) {
+      if (m.type !== 'childList' || !m.removedNodes.length) continue;
+      const nodes = [...m.removedNodes], stills = stillsOf(nodes);
+      if (!stills.imgs.length && !stills.bgs.length) continue;
+      const gone = { prev: m.previousSibling, next: m.nextSibling, nodes, ...stills, at: performance.now() };
+      removals.set(m, gone);
+      if (byParent.has(m.target)) byParent.get(m.target).push(gone); else byParent.set(m.target, [gone]);
+    }
+    for (const m of mutations) {
+      if (m.type !== 'childList' || !(byParent.has(m.target) || lastRemoval.has(m.target))) continue;
+      if (removals.has(m)) lastRemoval.set(m.target, removals.get(m));
+      if (!m.addedNodes.length) continue;
+      const added = [...m.addedNodes];
+      let gone = lastRemoval.get(m.target);
+      if (gone && performance.now() - gone.at <= GIF_HOLD_MAX_MS &&
+          ((m.previousSibling === gone.prev && m.nextSibling === gone.next) ||
+           gone.nodes.includes(m.previousSibling) || gone.nodes.includes(m.nextSibling))) {
+        lastRemoval.delete(m.target);
+      } else { // added first, and the old one removed after
+        gone = byParent.get(m.target)?.find((g) => added.includes(g.prev) || added.includes(g.next));
+        if (!gone) continue;
+      }
+      if (gone.imgs.length) {
+        const imgs = within(added, 'img').filter((i) => i.isConnected);
+        if (imgs.length === gone.imgs.length) imgs.forEach((img, i) => takeOverStill(img, gone.imgs[i]));
+      }
+      if (gone.bgs.length) {
+        const bgs = [...gone.bgs];
+        for (const n of added) bgHeirs.set(n, bgs);
+      }
+    }
+  }
+  function takeOverStill(img, { still, run }) {
+    if (img.dataset.still === 'replaced' || img.dataset.still === 'static') return;
+    img.__gifRun = run;
+    const want = img.__stillWant;
+    if (img.__stillFrame && !want) { // an element the page keeps and puts back
+      const own = img.__stillOwn || img.__stillFrame;
+      clearTimeout(run.timer);
+      run.want = null;
+      const delay = gifHoldDelay(run);
+      if (own === still) return;
+      lendStill(img, still);
+      run.timer = setTimeout(() => returnStill(img), delay);
+      return;
+    }
+    let el = img, attr = img.getAttribute('srcset') ? 'srcset' : 'src', value;
+    if (want) ({ el, attr, value } = want);
+    else {
+      const sources = img.closest('picture')?.querySelectorAll('source[srcset]') || [];
+      if (sources.length > 1) return; // no telling which one the browser will pick
+      if (sources.length) { el = sources[0]; attr = 'srcset'; }
+      value = el.getAttribute(attr);
+    }
+    if (!value) return;
+    img.__stillPending = null;
+    img.__stillFrame = still;
+    guardStill(img);
+    if (!holdGifChange(img, el, attr, value)) return;
+    img.dataset.still = 'still';
+    img.style.visibility = '';
+    watchStill(img);
+  }
+  // A background's first look, if it replaced an element that showed a still.
+  function inheritBackgroundStill(el) {
+    for (let n = el; n; n = n.parentNode) {
+      const old = bgHeirs.get(n)?.shift();
+      if (old) {
+        bgStills.set(el, { n: old.n, at: old.at, timer: null, value: null, still: old.still, own: null, want: null });
+        return;
+      }
+    }
+  }
+  // Document-level observers can't see into shadow roots.
+  const stillRootObserver = new MutationObserver((mutations) => {
+    if (enabled && !siteAllowed) passOnStills(mutations);
+  });
+
+  // 2. Piles of elements in the same place, shown one at a time. When a
+  // different one comes to the front, it keeps showing the picture that was in
+  // front before, until the switching stops.
+  const STACK_LEVELS = 3;  // how far above an element its pile can be gathered
+  const STACK_MAX = 60;    // more than this is a gallery; not worth measuring
+  const STILL_SEL = 'img[data-still="still"], [data-still-bg="blocked"]';
+  const stacks = new WeakMap(); // container -> { slots, observer }
+  function watchStill(el) {
+    const root = el.getRootNode();
+    if (root !== document && el.isConnected) {
+      if (el.tagName === 'IMG') stillImgObserver.observe(el, { attributes: true, attributeFilter: ['src', 'srcset'] });
+      if (!root.__stillSwapsWatched) {
+        root.__stillSwapsWatched = true;
+        stillRootObserver.observe(root, { childList: true, subtree: true });
+      }
+    }
+    // Measuring forces layout, and a gallery's stills land one by one.
+    newStills.add(el);
+    if (!newStillsTimer) newStillsTimer = setTimeout(findPiles, 50);
+  }
+  const newStills = new Set();
+  let newStillsTimer = null;
+  function findPiles() {
+    newStillsTimer = null;
+    const counts = new Map(), boxes = new Set();
+    for (const el of newStills) {
+      // The widest nearby container, as long as going wider finds more stills.
+      let box = null, most = 1, up = el.parentElement;
+      for (let i = 0; i < STACK_LEVELS && up && up !== document.documentElement; i++, up = up.parentElement) {
+        if (!counts.has(up)) counts.set(up, up.querySelectorAll(STILL_SEL).length);
+        const n = counts.get(up);
+        if (n > STACK_MAX) break;
+        if (n > most) { most = n; box = up; }
+      }
+      if (box) boxes.add(box);
+    }
+    newStills.clear();
+    if (enabled && !siteAllowed) boxes.forEach(watchPile);
+  }
+  function watchPile(box) {
+    let stack = stacks.get(box);
+    if (!stack) {
+      // A pile inside this one, found while the page was loading, is now ours.
+      for (const inner of box.querySelectorAll('*')) {
+        const old = stacks.get(inner);
+        if (old) { old.observer.disconnect(); old.slots.forEach(landSlot); stacks.delete(inner); }
+      }
+      stack = { slots: [], observer: null };
+      stack.observer = new MutationObserver((mutations) => {
+        if (!enabled || siteAllowed) return;
+        const by = mutations.filter((m) => m.type === 'childList' ||
+          (!/^(src|srcset|width|height|data-still.*)$/.test(m.attributeName) &&
+           (shownStill(m.target) || m.target.querySelector(STILL_SEL))));
+        if (by.length) checkStack(box, stack, by);
+      });
+      stack.observer.observe(box, { subtree: true, childList: true, attributes: true });
+      stacks.set(box, stack);
+    }
+    checkStack(box, stack);
+  }
+  function landSlot(slot) {
+    clearTimeout(slot.timer);
+    slot.lent.forEach(returnStill);
+    slot.lent.clear();
+  }
+  function checkStack(box, stack, by = []) {
+    const els = [...box.querySelectorAll(STILL_SEL)].filter(shownStill);
+    if (els.length > STACK_MAX) { stack.observer.disconnect(); stack.slots.forEach(landSlot); return; }
+    const wait = (slot, delay) => {
+      clearTimeout(slot.timer);
+      slot.delay = delay;
+      slot.timer = setTimeout(() => landSlot(slot), delay);
+    };
+    const origin = box.getBoundingClientRect();
+    const seen = [];
+    els.forEach((el, order) => {
+      if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return;
+      const b = el.getBoundingClientRect();
+      if (!b.width || !b.height) return;
+      const z = []; // outermost first
+      for (let n = el; n && n !== box; n = n.parentElement) z.unshift(parseInt(getComputedStyle(n).zIndex, 10) || 0);
+      seen.push({ el, z, order, x: b.left - origin.left, y: b.top - origin.top, w: b.width, h: b.height });
+    });
+    const above = (a, b) => {
+      for (let i = 0; i < Math.min(a.z.length, b.z.length); i++) if (a.z[i] !== b.z[i]) return a.z[i] - b.z[i];
+      return a.order - b.order;
+    };
+    seen.sort(above);
+    const samePlace = (a, b) => {
+      const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      return w > 0 && h > 0 && w * h > 0.5 * Math.max(a.w * a.h, b.w * b.h);
+    };
+    const fronts = [];
+    for (const s of seen) {
+      const i = fronts.findIndex((f) => samePlace(f, s));
+      if (i < 0) fronts.push(s); else fronts[i] = s;
+    }
+    for (const front of fronts) {
+      const slot = stack.slots.find((s) => samePlace(s.at, front));
+      if (!slot) {
+        stack.slots.push({ at: front, el: front.el, still: shownStill(front.el), run: newGifRun(), timer: null, delay: 0, lent: new Set() });
+        continue;
+      }
+      slot.at = front;
+      if (slot.el === front.el) {
+        slot.still = shownStill(front.el);
+        // The page may still be switching while the motion hold keeps this one
+        // in front, so its writes count even when nothing came of them.
+        if (slot.lent.size && by.some((m) => [...slot.lent].some((el) => m.target.contains(el)))) wait(slot, slot.delay);
+        continue;
+      }
+      const still = shownStill(slot.el) || slot.still;
+      slot.el = front.el;
+      slot.still = still;
+      if (shownStill(front.el) !== still) { lendStill(front.el, still); slot.lent.add(front.el); }
+      wait(slot, gifHoldDelay(slot.run));
+    }
+    if (stack.slots.length > STACK_MAX) stack.slots.splice(0, stack.slots.length - STACK_MAX).forEach(landSlot);
+  }
 
   // For verdicts that can arrive before the image itself: with the network
   // rule on, wait for the load so the first frame can be shown, not the icon.
@@ -1459,8 +1711,9 @@
   }
 
   function showBackgroundStill(el, value) {
+    if (!bgStills.has(el)) inheritBackgroundStill(el);
     let st = bgStills.get(el);
-    if (!st) { st = { n: 0, at: -Infinity, timer: null, value: null, still: null, want: null }; bgStills.set(el, st); }
+    if (!st) { st = { n: 0, at: -Infinity, timer: null, value: null, still: null, own: null, want: null }; bgStills.set(el, st); }
     if (st.still) blockBackground(el, [['background-image', st.still]]); // keep what is on screen
     if (value === st.want || (st.still && value === st.value && !st.want)) return;
     clearTimeout(st.timer);
@@ -1473,15 +1726,17 @@
       if (!ours || el.style.getPropertyValue('background-image') !== ours[3]) return; // the page moved on
       const urls = cssUrls(value);
       if (!urls.some((u) => gifStillSrc.has(u)) && urls.every((u) => notGifs.has(u) || !maybeGifUrl(u))) {
-        st.still = st.value = null;
+        st.still = st.own = st.value = null;
         unblockBackground(el);
         return;
       }
       const still = withStills(value);
-      if (!still) { st.still = st.value = null; blockBackground(el, [['background-image', 'none']]); return; }
+      if (!still) { st.still = st.own = st.value = null; blockBackground(el, [['background-image', 'none']]); return; }
       blockBackground(el, [['background-image', still]]);
       st.value = value;
+      st.own = null;
       st.still = el.style.getPropertyValue('background-image');
+      watchStill(el);
     };
     const known = Promise.all(cssUrls(value).filter(maybeGifUrl).map((u) => gifStill(u).then((r) => {
       if (r.ok && !r.gif) notGifs.add(u);
@@ -1581,7 +1836,7 @@
       else if (bgStills.has(el)) { // no GIF now: nothing on screen to keep, but the pace still counts
         const st = bgStills.get(el);
         clearTimeout(st.timer);
-        st.still = st.value = st.want = null;
+        st.still = st.own = st.value = st.want = null;
       }
     }
     for (const [el, props, bg] of hits) {
@@ -3168,6 +3423,7 @@
     const observer = new MutationObserver((mutations) => {
       let needsScan = false;
       const restyled = new Set(); // added or re-classed: check for GIF backgrounds
+      if (NETWORK_GIF_RULE && enabled && !siteAllowed) passOnStills(mutations); // before the new ones are looked at
       for (const mutation of mutations) {
         if (mutation.type === 'childList') {
           for (const node of mutation.addedNodes) {
