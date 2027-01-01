@@ -22,6 +22,10 @@ async function gif(w, h, ...colors) {
     .gif({ delay: colors.map(() => 80), loop: 0 }).toBuffer();
 }
 
+// A pile of two pictures in one place, the first in front.
+const PILE = (item) => `<style>#p { position: relative } #p > * { position: absolute; left: 0; top: 0 } .off { display: none }</style>
+  <div id="p">${item(0)}${item(1).replace(/^<(\w+)/, '<$1 data-second')}</div>`;
+
 let server, base, context, worker, files, hits;
 const PAGES = {
   '/img': '<img id="t" src="/anim.gif">',
@@ -37,6 +41,14 @@ const PAGES = {
   '/div': `<div id="t" style="width:40px;height:40px;background:url(/anim.gif)"></div>`,
   '/button': '<input type="image" id="t" src="/anim.gif" style="display:block">',
   '/svg': '<svg id="t" width="40" height="40" style="display:block"><image href="/anim.gif" width="40" height="40"/></svg>',
+  '/wrap': '<div id="w"><img src="/f0.gif" width="40" height="40" style="display:block"></div>',
+  '/shadowwrap': '<div id="t"></div><script>t.attachShadow({mode:"open"}).innerHTML = \'<div><img src="/f0.gif" style="display:block"></div>\'</script>',
+  '/bgwrap': `<div id="w"><div ${BOX.slice(0, -1)};background:url(/f0.gif)"></div></div>`,
+  '/stack': PILE((n) => `<img src="/f${n}.gif">`),
+  '/slides': PILE((n) => `<div class="s"><a><img src="/f${n}.gif"></a></div>`),
+  '/bgstack': PILE((n) => `<div style="width:40px;height:40px;background:url(/f${n}.gif)"></div>`),
+  '/shadowstack': `<div id="t"></div><script>t.attachShadow({mode:"open"}).innerHTML = '<div id="p" style="position:relative">' +
+    [0, 1].map((n) => '<img src="/f' + n + '.gif" style="position:absolute;left:0;top:0;opacity:' + (n ? 0 : 1) + '">').join('') + '</div>'</script>`,
   '/spacer': '<img id="t" src="/spacer.gif"><img id="t2" src="/spacer.gif" width="30" height="5">',
   '/gone': '<img id="t" src="/once.gif">',
 };
@@ -215,6 +227,101 @@ for (const [name, [url, change]] of Object.entries(SWITCHERS)) {
     });
   }
 }
+
+// The same loops built from several elements. `step(n)` shows picture n.
+const LOOPS = {
+  'innerHTML': ['/wrap', (n, ext) => { document.querySelector('#w').innerHTML = `<img src="/f${n}${ext}" width="40" height="40" style="display:block">`; }],
+  'innerHTML, unsized': ['/wrap', (n, ext) => { document.querySelector('#w').innerHTML = `<p style="margin:0"><img src="/f${n}${ext}" style="display:block"></p>`; }],
+  'replaceWith': ['/wrap', (n, ext) => {
+    const img = document.createElement('img'); img.src = `/f${n}${ext}`; img.style.display = 'block';
+    document.querySelector('#w img').replaceWith(img);
+  }],
+  'append then remove': ['/wrap', (n, ext) => {
+    const w = document.querySelector('#w'), img = new Image(); img.src = `/f${n}${ext}`; img.style.display = 'block';
+    w.append(img); w.firstElementChild.remove();
+  }],
+  'kept elements put back in turn': ['/wrap', (n, ext) => {
+    const w = document.querySelector('#w');
+    window.__kept ||= [0, 1].map((k) => { const i = new Image(); i.src = `/f${k}${ext}`; i.style.display = 'block'; return i; });
+    w.replaceChildren(window.__kept[n]);
+  }],
+  'innerHTML in a shadow root': ['/shadowwrap', (n, ext) => {
+    document.querySelector('#t').shadowRoot.querySelector('div').innerHTML = `<img src="/f${n}${ext}" style="display:block">`;
+  }],
+  'replaced background elements': ['/bgwrap', (n) => {
+    document.querySelector('#w').innerHTML = `<div style="width:40px;height:40px;background:url(/f${n}.gif)"></div>`;
+  }],
+};
+const TOGGLES = {
+  display: (n) => { [...document.querySelector('#p').children].forEach((e, i) => { e.style.display = i === n ? '' : 'none'; }); },
+  visibility: (n) => { [...document.querySelector('#p').children].forEach((e, i) => { e.style.visibility = i === n ? 'visible' : 'hidden'; }); },
+  opacity: (n) => { [...document.querySelector('#p').children].forEach((e, i) => { e.style.opacity = i === n ? '1' : '0'; }); },
+  'z-index': (n) => { [...document.querySelector('#p').children].forEach((e, i) => { e.style.zIndex = i === n ? '2' : '1'; }); },
+  class: (n) => { [...document.querySelector('#p').children].forEach((e, i) => { e.className = i === n ? '' : 'off'; }); },
+  hidden: (n) => { [...document.querySelector('#p').children].forEach((e, i) => { e.style.display = ''; e.toggleAttribute('hidden', i !== n); }); },
+};
+for (const page of ['/stack', '/slides', '/bgstack']) {
+  for (const [name, fn] of Object.entries(TOGGLES)) LOOPS[`${page.slice(1)} by ${name}`] = [page, fn];
+}
+LOOPS['stack in a shadow root'] = ['/shadowstack', (n) => {
+  [...document.querySelector('#t').shadowRoot.querySelectorAll('img')].forEach((e, i) => { e.style.opacity = i === n ? '1' : '0'; });
+}];
+const EXTS = { innerHTML: ['.gif', ''], replaceWith: ['.gif', ''], 'append then remove': ['.gif', ''] };
+for (const [name, [url, step]] of Object.entries(LOOPS)) {
+  for (const ext of EXTS[name] || ['.gif']) {
+    test(`loop of several elements, ${name} (${ext || 'no extension'}): stays on one picture, then lands on the last`, async () => {
+      const page = await open(url);
+      await page.evaluate(([src, ext]) => {
+        const step = new Function('return ' + src)();
+        window.__step = (n) => step(n, ext);
+        window.__step(0);
+      }, [step.toString(), ext]);
+      await expect.poll(() => colour(page)).toBe('red');
+      await page.waitForTimeout(500);
+      await page.evaluate(() => { let n = 0; window.__loop = setInterval(() => window.__step(++n % 2), 250); });
+      expect(await coloursOverTime(page, 24)).toEqual(['red']);
+      await page.evaluate(() => { clearInterval(window.__loop); window.__step(1); });
+      await expect.poll(() => colour(page)).toBe('green');
+      // A single change, later, shows as well.
+      await page.waitForTimeout(400);
+      await page.evaluate(() => window.__step(0));
+      await expect.poll(() => colour(page)).toBe('red');
+      await page.close();
+    });
+  }
+}
+
+// Something else near the pile that never stops must not keep the old picture up.
+const BUSY = {
+  'an attribute on the wrapper': () => { const p = document.querySelector('#p'); p.dataset.tick = String(Date.now()); },
+  'the wrapper\'s colour': () => { const p = document.querySelector('#p'); p.style.color = `rgb(${Date.now() % 255},0,0)`; },
+  'the picture\'s own colour': () => { const p = document.querySelector('#p'); p.lastElementChild.style.color = `rgb(${Date.now() % 255},0,0)`; },
+  'the picture pulsing': () => { const p = document.querySelector('#p'); p.lastElementChild.style.opacity = String(0.9 + (Date.now() % 10) / 100); },
+  'the picture moving': () => { const p = document.querySelector('#p'); p.lastElementChild.style.transform = `translateX(${Date.now() % 7}px)`; },
+};
+for (const [name, tick] of Object.entries(BUSY)) {
+  test(`one change in a pile lands while the page keeps changing ${name}`, async () => {
+    const page = await open('/stack');
+    await page.evaluate(TOGGLES.class, 0);
+    await expect.poll(() => colour(page)).toBe('red');
+    await page.evaluate((src) => { const tick = new Function('return ' + src)(); setInterval(() => tick(), 100); }, tick.toString());
+    await page.waitForTimeout(500);
+    await page.evaluate(TOGGLES.class, 1);
+    await expect.poll(() => colour(page), { timeout: name.endsWith('pulsing') ? 6000 : 1500 }).toBe('green');
+    await page.close();
+  });
+}
+
+test('a GIF element replaced by a photo element shows the photo', async () => {
+  for (const url of ['/photo.png', '/photo']) {
+    const page = await open('/wrap');
+    await expect.poll(() => colour(page)).toBe('red');
+    await page.evaluate((u) => { document.querySelector('#w').innerHTML = `<img src="${u}" style="display:block">`; }, url);
+    await expect.poll(() => colour(page)).toBe('green');
+    expect(await page.$eval('#w img', (el) => new URL(el.src).pathname)).toBe(url);
+    await page.close();
+  }
+});
 
 test('a GIF that cannot be fetched again falls back to the pause picture', async () => {
   const page = await open('/gone');
