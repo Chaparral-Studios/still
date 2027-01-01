@@ -10,6 +10,7 @@ What it blocks:
 • Video on X (x.com and twitter.com) — never plays at all, not even on a tap
 • Animated canvas and WebGL graphics — frozen once they start redrawing continuously; games and maps you click into keep working
 • Scroll-linked and JavaScript-driven motion — parallax, scroll effects and sliding carousels hold still
+• Numbers that count up rapidly — held still, then shown at their final value
 • JavaScript-driven page-load flourishes — jQuery `.animate` sweep effects, "curtain bar" reveals, and similar attention-grabbing intros
 • Per-site rule pack — sites with known animation patterns (e.g. president.mit.edu's hero curtain) get tailored protection without breaking the rest of the page
 
@@ -21,4 +22,4 @@ What it doesn't break:
 
 Built for people with vestibular sensitivities, migraine triggers, or anyone who just wants the web to hold still.
 
-Still runs entirely on-device. No data is collected, transmitted, or stored.
+Still runs entirely on your device. It collects no data, and your settings stay in Safari.
